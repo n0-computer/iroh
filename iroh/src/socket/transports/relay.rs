@@ -33,26 +33,35 @@ type RelayAddrWatcher =
 
 #[derive(Debug)]
 pub(crate) struct RelayTransport {
-    /// Queue to receive datagrams from relays for [`noq::AsyncUdpSocket::poll_recv`].
-    relay_datagram_recv_queue: mpsc::Receiver<RelayRecvDatagram>,
     /// Channel on which to send datagrams via a relay server.
     relay_datagram_send_channel: RelaySender,
-    /// A datagram from the last poll_recv that didn't quite fit our buffers.
-    pending_item: Option<RelayRecvDatagram>,
     actor_sender: mpsc::Sender<RelayActorMessage>,
     _actor_handle: AbortOnDropHandle<()>,
     my_relay: HomeRelayWatch,
     my_endpoint_id: EndpointId,
 }
 
-impl std::fmt::Display for RelayTransport {
+/// The receive half of a [`RelayTransport`], driven by its own noq socket task.
+#[derive(Debug)]
+pub(crate) struct RelayReceiver {
+    /// Queue to receive datagrams from relays for [`noq::AsyncUdpSocket::poll_recv`].
+    relay_datagram_recv_queue: mpsc::Receiver<RelayRecvDatagram>,
+    /// A datagram from the last poll_recv that didn't quite fit our buffers.
+    pending_item: Option<RelayRecvDatagram>,
+}
+
+impl std::fmt::Display for RelayReceiver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "RelayTransport")
     }
 }
 
 impl RelayTransport {
-    pub(crate) fn new(config: RelayActorConfig, cancel_token: CancellationToken) -> Self {
+    /// Starts the relay actor and returns the transport and its receive half.
+    pub(crate) fn new(
+        config: RelayActorConfig,
+        cancel_token: CancellationToken,
+    ) -> (Self, RelayReceiver) {
         let (relay_datagram_send_tx, relay_datagram_send_rx) = RelaySender::channel(256);
 
         let (relay_datagram_recv_tx, relay_datagram_recv_rx) = mpsc::channel(512);
@@ -73,21 +82,26 @@ impl RelayTransport {
             .instrument(info_span!("relay-actor")),
         ));
 
-        Self {
-            relay_datagram_recv_queue: relay_datagram_recv_rx,
+        let transport = Self {
             relay_datagram_send_channel: relay_datagram_send_tx,
-            pending_item: None,
             actor_sender,
             _actor_handle: actor_handle,
             my_relay,
             my_endpoint_id,
-        }
+        };
+        let recv = RelayReceiver {
+            relay_datagram_recv_queue: relay_datagram_recv_rx,
+            pending_item: None,
+        };
+        (transport, recv)
     }
 
     pub(crate) fn create_sender(&self) -> RelaySender {
         self.relay_datagram_send_channel.clone()
     }
+}
 
+impl RelayReceiver {
     pub(super) fn poll_recv(
         &mut self,
         cx: &mut Context,
@@ -211,7 +225,9 @@ impl RelayTransport {
             Poll::Pending
         }
     }
+}
 
+impl RelayTransport {
     pub(super) fn local_addr_watch(&self) -> RelayAddrWatcher {
         let my_endpoint_id = self.my_endpoint_id;
         self.my_relay
@@ -228,7 +244,9 @@ impl RelayTransport {
             sender: self.actor_sender.clone(),
         }
     }
+}
 
+impl RelayReceiver {
     /// Makes sure we have a pending item stored, if not, it'll poll a new one from the queue.
     ///
     /// Returns a mutable reference to the stored pending item.
@@ -414,22 +432,18 @@ mod tests {
         num::NonZeroU16,
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
         },
         task::{Wake, Waker},
         time::Duration,
     };
 
     use iroh_base::{EndpointId, SecretKey};
-    use iroh_relay::{
-        RelayMap,
-        tls::{CaTlsConfig, default_provider},
-    };
     use tokio::task::JoinSet;
     use tracing::debug;
 
     use super::*;
-    use crate::{defaults::staging, dns::DnsResolver, socket::transports::Addr};
+    use crate::{defaults::staging, socket::transports::Addr};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_relay_datagram_queue() {
@@ -480,26 +494,14 @@ mod tests {
         }
     }
 
-    /// Builds a [`RelayTransport`] that never actually dials a relay (its home
-    /// relay watcher is left unset), just so we get a real `poll_recv` to exercise.
-    fn test_relay_transport() -> (RelayTransport, mpsc::Sender<RelayRecvDatagram>) {
-        let config = RelayActorConfig {
-            my_relay: HomeRelayWatch::default(),
-            secret_key: SecretKey::from_bytes(&[7u8; 32]),
-            dns_resolver: DnsResolver::new(),
-            proxy_url: None,
-            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
-            ipv6_reported: Arc::new(AtomicBool::new(false)),
-            tls_config: CaTlsConfig::insecure_skip_verify()
-                .client_config(default_provider())
-                .expect("infallible"),
-            metrics: Default::default(),
-            relay_map: RelayMap::empty(),
-        };
-        let mut transport = RelayTransport::new(config, CancellationToken::new());
+    /// Builds a [`RelayReceiver`] fed by the returned sender instead of a relay actor.
+    fn test_relay_receiver() -> (RelayReceiver, mpsc::Sender<RelayRecvDatagram>) {
         let (sender, receiver) = mpsc::channel(16);
-        transport.relay_datagram_recv_queue = receiver;
-        (transport, sender)
+        let recv = RelayReceiver {
+            relay_datagram_recv_queue: receiver,
+            pending_item: None,
+        };
+        (recv, sender)
     }
 
     #[derive(Default)]
@@ -518,7 +520,7 @@ mod tests {
             (None, Bytes::from(vec![0u8; 4000])),
             (None, Bytes::new()),
         ] {
-            let (mut transport, sender) = test_relay_transport();
+            let (mut recv, sender) = test_relay_receiver();
             let url = staging::default_na_east_relay().url;
             let sources = [
                 SecretKey::from_bytes(&[8u8; 32]).public(),
@@ -559,7 +561,7 @@ mod tests {
             let mut recv_infos: [RecvInfo; 4] = std::array::from_fn(|_| RecvInfo::default());
             let mut cx = Context::from_waker(Waker::noop());
             assert!(matches!(
-                transport.poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos),
+                recv.poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos),
                 Poll::Ready(Ok(2))
             ));
             for i in 0..messages.len() {
@@ -580,7 +582,7 @@ mod tests {
             (None, Bytes::from(vec![0u8; 4000])),
             (None, Bytes::new()),
         ] {
-            let (mut transport, sender) = test_relay_transport();
+            let (mut recv, sender) = test_relay_receiver();
             let url = staging::default_na_east_relay().url;
             let src = SecretKey::from_bytes(&[8u8; 32]).public();
             for _ in 0..2 {
@@ -613,22 +615,20 @@ mod tests {
             let mut recv_infos: [RecvInfo; 2] = std::array::from_fn(|_| RecvInfo::default());
 
             assert!(
-                transport
-                    .poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos)
+                recv.poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos)
                     .is_pending()
             );
             assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-            assert_eq!(transport.relay_datagram_recv_queue.len(), 1);
+            assert_eq!(recv.relay_datagram_recv_queue.len(), 1);
             assert!(matches!(
-                transport.poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos),
+                recv.poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos),
                 Poll::Ready(Ok(1))
             ));
             assert_eq!(&bufs[0][..metas[0].len], b"usable");
             assert_eq!(metas[0].stride, 6);
             assert_eq!(recv_infos[0].remote(), &Addr::Relay(url, src));
             assert!(
-                transport
-                    .poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos)
+                recv.poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos)
                     .is_pending()
             );
             assert_eq!(

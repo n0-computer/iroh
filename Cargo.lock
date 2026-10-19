@@ -3161,12 +3161,13 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753"
+source = "git+https://github.com/n0-computer/noq?rev=687422deb7a803434b8c44ab4bf2345d4aa8c2b1#687422deb7a803434b8c44ab4bf2345d4aa8c2b1"
 dependencies = [
+ "atomic-waker",
  "bytes",
  "cfg_aliases",
  "derive_more",
+ "ipnet",
  "noq-proto",
  "noq-udp",
  "pin-project-lite",
@@ -3183,8 +3184,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
+source = "git+https://github.com/n0-computer/noq?rev=687422deb7a803434b8c44ab4bf2345d4aa8c2b1#687422deb7a803434b8c44ab4bf2345d4aa8c2b1"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -3215,8 +3215,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "644078bb3d5ba45fcc5319a86bef2edcfbfd513affa0ac0a4d81a0d7a9079684"
+source = "git+https://github.com/n0-computer/noq?rev=687422deb7a803434b8c44ab4bf2345d4aa8c2b1#687422deb7a803434b8c44ab4bf2345d4aa8c2b1"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -4831,7 +4830,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

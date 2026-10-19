@@ -58,3 +58,8 @@ trait_method_marked_deprecated = { required-update = "minor" }
 type_associated_const_marked_deprecated = { required-update = "minor" }
 type_marked_deprecated = { required-update = "minor" }
 type_method_marked_deprecated = { required-update = "minor"}
+
+[patch.crates-io]
+noq = { git = "https://github.com/n0-computer/noq", rev = "687422deb7a803434b8c44ab4bf2345d4aa8c2b1" }
+noq-proto = { git = "https://github.com/n0-computer/noq", rev = "687422deb7a803434b8c44ab4bf2345d4aa8c2b1" }
+noq-udp = { git = "https://github.com/n0-computer/noq", rev = "687422deb7a803434b8c44ab4bf2345d4aa8c2b1" }
