@@ -3121,8 +3121,7 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "noq"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c2cf8bf3b78c2684a8485782c3357344416f264050f8d08a06c45c4642d87a2"
+source = "git+https://github.com/ONREZA/noq?rev=771452f4ba2c25953d5e36fe312e191feeb1a10c#771452f4ba2c25953d5e36fe312e191feeb1a10c"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3143,8 +3142,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afb15c81d1f9b529d0c1f5095ee2e799eca9f361aa5f712424e758ce90f825d3"
+source = "git+https://github.com/ONREZA/noq?rev=771452f4ba2c25953d5e36fe312e191feeb1a10c#771452f4ba2c25953d5e36fe312e191feeb1a10c"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
