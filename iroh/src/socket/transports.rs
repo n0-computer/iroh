@@ -1324,8 +1324,7 @@ mod tests {
             TransportsSender,
             impl futures_util::Stream<Item = ()> + Unpin,
         ) {
-            use futures_util::StreamExt;
-            let (sender, receiver) = RelaySender::bounded_for_test(capacity);
+            let (sender, receiver) = RelaySender::channel(capacity);
             let sender = TransportsSender {
                 #[cfg(not(wasm_browser))]
                 ip: IpTransports::bind(ip_configs, &EndpointMetrics::default())
@@ -1337,7 +1336,10 @@ mod tests {
             };
             (
                 sender,
-                tokio_stream::wrappers::ReceiverStream::new(receiver).map(|_| ()),
+                Box::pin(futures_util::stream::unfold(
+                    receiver,
+                    |mut receiver| async move { receiver.recv().await.map(|_| ((), receiver)) },
+                )),
             )
         }
     }
@@ -1422,6 +1424,63 @@ mod tests {
 
         // THEN: the sender stops batching.
         assert_eq!(sender.max_transmit_segments(), NonZeroUsize::MIN);
+    }
+
+    #[cfg(all(not(wasm_browser), with_crypto_provider))]
+    #[tokio::test]
+    async fn dropped_relay_transmit_releases_send_queue_slot() {
+        use futures_util::{FutureExt, StreamExt};
+        use noq::UdpSender as _;
+
+        use crate::{
+            RelayMode,
+            endpoint::{Endpoint, presets},
+            socket::mapped_addrs::MappedAddr,
+        };
+
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let sock = endpoint.inner().unwrap().sock.clone();
+        let (sender, mut relay_receiver) =
+            TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let [mut active, mut idle] = [sender.clone(), sender].map(|sender| {
+            Box::pin(Sender {
+                sock: sock.clone(),
+                sender,
+            })
+        });
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let transmit = noq_udp::Transmit {
+            destination: sock
+                .mapped_addrs
+                .relay_addrs
+                .get(&(relay_url, endpoint.id()))
+                .private_socket_addr(),
+            ecn: None,
+            contents: b"datagram",
+            segment_size: None,
+            src_ip: None,
+        };
+
+        std::future::poll_fn(|cx| active.as_mut().poll_send(&transmit, cx))
+            .await
+            .unwrap();
+        std::future::poll_fn(|cx| idle.as_mut().poll_send(&transmit, cx))
+            .await
+            .unwrap();
+        relay_receiver.next().await.unwrap();
+        std::future::poll_fn(|cx| active.as_mut().poll_send(&transmit, cx))
+            .await
+            .unwrap();
+
+        assert!(
+            relay_receiver.next().now_or_never().is_some(),
+            "the idle sender kept the only send queue slot"
+        );
+        endpoint.close().await;
     }
 
     fn custom_only_transports(custom: Vec<Box<dyn CustomEndpoint>>) -> Transports {

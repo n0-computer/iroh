@@ -60,6 +60,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 use url::Url;
 
+use super::RelaySendReceiver;
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
 use crate::{endpoint::RelayStatus, net_report::Report, socket::Metrics as SocketMetrics};
@@ -1178,7 +1179,7 @@ impl RelayActor {
     pub(super) async fn run(
         mut self,
         mut receiver: mpsc::Receiver<RelayActorMessage>,
-        mut datagram_send_channel: mpsc::Receiver<RelaySendItem>,
+        mut datagram_send_channel: RelaySendReceiver,
     ) {
         // When this future is present, it is sending pending datagrams to an
         // ActiveRelayActor.  We can not process further datagrams during this time.
@@ -1578,8 +1579,8 @@ mod tests {
     use super::{
         ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
         ActiveRelayPrioMessage, Config, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayActorMessage,
-        RelayConnectionOptions, RelayMap, RelayRecvDatagram, RelaySendItem, Report,
-        UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        RelayConnectionOptions, RelayMap, RelayRecvDatagram, RelaySendItem, RelaySendReceiver,
+        Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
     use crate::{dns::DnsResolver, metrics::SocketMetrics, test_utils};
 
@@ -1818,7 +1819,11 @@ mod tests {
         };
         let actor = RelayActor::new(config, datagram_recv_tx, CancellationToken::new());
         let (msg_tx, msg_rx) = mpsc::channel(128);
-        let (datagram_send_tx, datagram_send_rx) = mpsc::channel(256);
+        let (datagram_send_tx, receiver) = mpsc::channel(256);
+        let datagram_send_rx = RelaySendReceiver {
+            receiver,
+            space: Default::default(),
+        };
         let task = AbortOnDropHandle::new(tokio::spawn(actor.run(msg_rx, datagram_send_rx)));
         (msg_tx, datagram_send_tx, datagram_recv_rx, task)
     }
