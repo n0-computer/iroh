@@ -209,6 +209,8 @@ struct ZoneCache {
     cache: LruCache<PublicKeyBytes, CachedZone>,
     /// Cache for DHT entries, this must have a finite TTL
     /// so we don't cache stale entries indefinitely.
+    ///
+    /// Every entry must have [`DHT_CACHE_TTL`] for the size hint of `iter` to be exact.
     #[debug("dht_cache")]
     dht_cache: TtlCache<PublicKeyBytes, CachedZone>,
     #[debug("metrics")]
@@ -265,9 +267,7 @@ impl ZoneCache {
         let zone = CachedZone::from_signed_packet(signed_packet).anyerr()?;
         let res = zone.resolve(name, record_type);
         self.dht_cache.insert(pubkey, zone, DHT_CACHE_TTL);
-        self.metrics
-            .cache_zones_dht
-            .set(self.dht_cache.iter().count() as i64);
+        self.update_dht_cache_metric();
         Ok(res)
     }
 
@@ -296,9 +296,15 @@ impl ZoneCache {
         self.cache.pop(pubkey);
         self.dht_cache.remove(pubkey);
         self.metrics.cache_zones.set(self.cache.len() as i64);
-        self.metrics
-            .cache_zones_dht
-            .set(self.dht_cache.iter().count() as i64);
+        self.update_dht_cache_metric();
+    }
+
+    /// Sets the `cache_zones_dht` metric to the number of unexpired zones in the DHT cache.
+    fn update_dht_cache_metric(&mut self) {
+        // All entries have the same TTL, so `iter` drops every expired entry and its size hint is
+        // exact. Counting the iterator would walk the whole cache under the lock of every lookup.
+        let len = self.dht_cache.iter().size_hint().0;
+        self.metrics.cache_zones_dht.set(len as i64);
     }
 }
 
@@ -326,5 +332,78 @@ impl CachedZone {
         trace!(name=%name, typ=%record_type, "resolve in zone");
         let key = RrKey::new(name.into(), record_type);
         self.records.get(&key).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use iroh_base::SecretKey;
+    use n0_error::StdResultExt;
+
+    use super::*;
+
+    #[test]
+    fn dht_zone_insert_cost_is_independent_of_cache_size() -> Result {
+        const CACHED_ZONES: u64 = 50_000;
+        const INSERTS: u32 = 1_000;
+        let secret_key = SecretKey::generate();
+        let packet =
+            SignedPacket::from_txt_strings(&secret_key, "_iroh", ["relay=https://relay"], 30)?;
+        let name = Name::from_labels(["_iroh"]).anyerr()?;
+        let mut empty = ZoneCache::new(DEFAULT_CACHE_CAPACITY, Default::default());
+        let mut full = ZoneCache::new(DEFAULT_CACHE_CAPACITY, Default::default());
+        for i in 0..CACHED_ZONES {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&i.to_be_bytes());
+            let zone = CachedZone {
+                timestamp: Timestamp::now(),
+                records: BTreeMap::new(),
+            };
+            let pubkey = PublicKeyBytes::new_unchecked(key);
+            full.dht_cache.insert(pubkey, zone, DHT_CACHE_TTL);
+        }
+
+        let timed_insert = |cache: &mut ZoneCache| -> Result<Duration> {
+            let start = Instant::now();
+            cache.insert_and_resolve_dht(&packet, &name, RecordType::TXT)?;
+            Ok(start.elapsed())
+        };
+        let mut empty_time = Duration::ZERO;
+        let mut full_time = Duration::ZERO;
+        for _ in 0..INSERTS {
+            empty_time += timed_insert(&mut empty)?;
+            full_time += timed_insert(&mut full)?;
+        }
+        assert!(
+            full_time < 3 * empty_time,
+            "{INSERTS} inserts took {full_time:?} with {CACHED_ZONES} cached DHT zones, \
+             {empty_time:?} with none"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dht_cache_metric_counts_zones() -> Result {
+        let metrics = Arc::new(Metrics::default());
+        let mut cache = ZoneCache::new(DEFAULT_CACHE_CAPACITY, metrics.clone());
+        let name = Name::from_labels(["_iroh"]).anyerr()?;
+        let mut packets = Vec::new();
+        for _ in 0..3 {
+            let secret_key = SecretKey::generate();
+            let packet =
+                SignedPacket::from_txt_strings(&secret_key, "_iroh", ["relay=https://relay"], 30)?;
+            cache.insert_and_resolve_dht(&packet, &name, RecordType::TXT)?;
+            packets.push(packet);
+        }
+        assert_eq!(metrics.cache_zones_dht.get(), 3);
+
+        cache.insert_and_resolve_dht(&packets[0], &name, RecordType::TXT)?;
+        assert_eq!(metrics.cache_zones_dht.get(), 3);
+
+        cache.remove(&PublicKeyBytes::from_signed_packet(&packets[1]));
+        assert_eq!(metrics.cache_zones_dht.get(), 2);
+        Ok(())
     }
 }
