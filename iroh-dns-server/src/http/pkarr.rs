@@ -11,6 +11,9 @@ use tracing::info;
 use super::error::AppError;
 use crate::{state::AppState, store::PacketSource, util::PublicKeyBytes};
 
+/// The size of the largest valid request body, a signed packet without its public key.
+pub(super) const MAX_BODY_SIZE: usize = SignedPacket::MAX_BYTES - PublicKey::LENGTH;
+
 pub(super) async fn put(
     State(state): State<AppState>,
     Path(key): Path<String>,
