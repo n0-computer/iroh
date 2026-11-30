@@ -376,10 +376,21 @@ async fn metrics_middleware(
 #[cfg(test)]
 mod tests {
     use std::{
+        convert::Infallible,
         net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Duration,
     };
 
+    use axum::{
+        body::Body,
+        extract::{ConnectInfo, Request},
+    };
+    use bytes::Bytes;
+    use http::StatusCode;
     use iroh::{
         RelayUrl, SecretKey,
         address_lookup::{EndpointInfo, PkarrRelayClient},
@@ -394,8 +405,35 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
+    use tower::ServiceExt;
 
-    use crate::{http::HttpsConfig, server::Server};
+    use super::RateLimitConfig;
+    use crate::{
+        config::Config,
+        dns::DnsHandler,
+        http::HttpsConfig,
+        metrics::Metrics,
+        server::Server,
+        state::AppState,
+        store::{Options, ZoneStore},
+    };
+
+    struct ReadBuffer {
+        data: [u8; 8192],
+        live: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for ReadBuffer {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for ReadBuffer {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     /// Linux completes at most `backlog + 1` handshakes that are not yet accepted,
     /// then drops further SYNs, so a sequential connect beyond that times out.
@@ -657,6 +695,44 @@ mod tests {
         assert_eq!(records[0].to_string(), format!("relay={RELAY_URL}"));
 
         server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pkarr_put_body_releases_read_buffers() -> n0_error::Result {
+        let metrics = Arc::new(Metrics::default());
+        let store = ZoneStore::in_memory(Options::default(), metrics.clone())?;
+        let dns_handler = DnsHandler::new(store.clone(), &Config::default().dns, metrics.clone())?;
+        let state = AppState {
+            store,
+            dns_handler,
+            metrics,
+        };
+        let app = super::create_app(state, &RateLimitConfig::Disabled);
+        let live = Arc::new(AtomicUsize::new(0));
+        let chunks = (0..1000).map(move |_| {
+            let held = live.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                held, 0,
+                "read buffers of earlier body chunks are still held"
+            );
+            let buffer = ReadBuffer {
+                data: [0; 8192],
+                live: live.clone(),
+            };
+            Ok::<_, Infallible>(Bytes::from_owner(buffer).slice(..1))
+        });
+        let key = SecretKey::generate().public().to_z32();
+        let mut request = Request::put(format!("/pkarr/{key}"))
+            .body(Body::from_stream(tokio_stream::iter(chunks)))
+            .anyerr()?;
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 1234))));
+
+        let response = app.oneshot(request).await.anyerr()?;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         Ok(())
     }
 
