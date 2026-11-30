@@ -42,6 +42,7 @@ pub fn tls_config() -> TlsConfig {
     TlsConfig {
         cert: CertConfig::Manual { server_config },
         https_bind_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+        https_listener: None,
     }
 }
 
@@ -50,6 +51,14 @@ pub fn tls_config() -> TlsConfig {
 /// - Binds http to an OS assigned port on ipv4.
 /// - Uses [`tls_config`] to enable TLS.
 /// - Uses default limits.
+///
+/// Because [`RelayConfig::relay_urls`] is unset, this relay offers protocol v1 and v2
+/// only. To also offer [`ProtocolVersion::V3`], pre-bind the HTTPS listener so its port
+/// is known, build [`RelayConfig::tls`] via [`TlsConfig::from_https_listener`] (using
+/// [`self_signed_tls_certs_and_config`]), and set [`RelayConfig::relay_urls`] to the URL
+/// test clients will dial, for example `https://localhost:{port}/`.
+///
+/// [`ProtocolVersion::V3`]: crate::http::ProtocolVersion::V3
 pub fn relay_config() -> RelayConfig {
     RelayConfig {
         http_bind_addr: (Ipv4Addr::LOCALHOST, 0).into(),
@@ -58,6 +67,9 @@ pub fn relay_config() -> RelayConfig {
         key_cache_capacity: Some(1024),
         listen_backlog: None,
         access: Arc::new(AllowAll),
+        min_protocol_version: crate::http::ProtocolVersion::OLDEST,
+        relay_urls: None,
+        http_listener: None,
     }
 }
 
@@ -75,7 +87,7 @@ pub fn quic_config() -> QuicConfig {
 
 /// Creates a [`ServerConfig`] suitable for testing.
 ///
-/// - Relaying is enabled using [`relay_config`]
+/// - Relaying is enabled using [`relay_config`], which offers relay protocol v1 and v2 only.
 /// - QUIC addr discovery is disabled.
 /// - Metrics are not enabled.
 pub fn server_config() -> ServerConfig {

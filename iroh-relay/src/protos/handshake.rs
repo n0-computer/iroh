@@ -51,6 +51,9 @@ use crate::server::{Access, ClientRequest, DynAccessControl, OnDisconnectGuard};
 /// Domain separation string for the [`ServerChallenge`] signature
 const DOMAIN_SEP_CHALLENGE: &str = "iroh-relay handshake v1 challenge signature";
 
+/// Domain separation string for the [`ServerChallenge`] signature bound to the relay URL (v3).
+const DOMAIN_SEP_CHALLENGE_V3: &str = "iroh-relay handshake v3 challenge signature";
+
 /// Domain separation label for [`KeyMaterialClientAuth`]'s use of [`ExportKeyingMaterial`]
 #[cfg(not(wasm_browser))]
 const DOMAIN_SEP_TLS_EXPORT_LABEL: &[u8] = b"iroh-relay handshake v1";
@@ -207,7 +210,10 @@ impl ServerChallenge {
     }
 
     /// The actual message bytes to sign (and verify against) for this challenge.
-    fn message_to_sign(&self) -> [u8; 32] {
+    ///
+    /// When `relay_url` is `Some`, binds the derived message to that canonical relay URL
+    /// (protocol v3).
+    fn message_to_sign(&self, relay_url: Option<&str>) -> [u8; 32] {
         // We're signing a key instead of the direct challenge.
         // This gives us domain separation protecting from multiple possible attacks,
         // but especially this one:
@@ -216,23 +222,43 @@ impl ServerChallenge {
         // signature, if it maliciously choses the challenge instead of generating it
         // randomly.
         // Deriving a key to sign instead mitigates this attack.
-        blake3::derive_key(DOMAIN_SEP_CHALLENGE, &self.challenge)
+        match relay_url {
+            None => blake3::derive_key(DOMAIN_SEP_CHALLENGE, &self.challenge),
+            // Bind the signature to the dialed relay URL so a malicious relay cannot
+            // forward another relay's challenge and replay the signature there.
+            // `self.challenge` is fixed-length, so concatenating the URL is unambiguous.
+            Some(url) => *blake3::Hasher::new_derive_key(DOMAIN_SEP_CHALLENGE_V3)
+                .update(&self.challenge)
+                .update(url.as_bytes())
+                .finalize()
+                .as_bytes(),
+        }
     }
 }
 
 impl ClientAuth {
     /// Generates a signature for the given challenge from the server.
-    pub(crate) fn new(secret_key: &SecretKey, challenge: &ServerChallenge) -> Self {
+    pub(crate) fn new(
+        secret_key: &SecretKey,
+        challenge: &ServerChallenge,
+        relay_url: Option<&str>,
+    ) -> Self {
         Self {
             public_key: secret_key.public(),
-            signature: secret_key.sign(&challenge.message_to_sign()).to_bytes(),
+            signature: secret_key
+                .sign(&challenge.message_to_sign(relay_url))
+                .to_bytes(),
         }
     }
 
     /// Verifies this client's authentication given the challenge this was sent in response to.
     #[cfg(feature = "server")]
-    pub(crate) fn verify(&self, challenge: &ServerChallenge) -> Result<(), Box<VerificationError>> {
-        let message = challenge.message_to_sign();
+    pub(crate) fn verify(
+        &self,
+        challenge: &ServerChallenge,
+        relay_url: Option<&str>,
+    ) -> Result<(), Box<VerificationError>> {
+        let message = challenge.message_to_sign(relay_url);
         self.public_key
             .verify(&message, &Signature::from_bytes(&self.signature))
             .map_err(|err| {
@@ -337,9 +363,14 @@ impl KeyMaterialClientAuth {
 /// but before having received a response for whether that worked or not.
 ///
 /// This requires access to the client's secret key to sign a challenge.
+///
+/// `relay_url` must be the canonical URL the client dialed (see
+/// [`RelayUrl::signature_canonical`](iroh_base::RelayUrl::signature_canonical)),
+/// set for protocol v3 and later.
 pub(crate) async fn clientside(
     io: &mut (impl BytesStreamSink + ExportKeyingMaterial),
     secret_key: &SecretKey,
+    relay_url: Option<&str>,
 ) -> Result<ServerConfirmsAuth, Error> {
     let (tag, frame) = read_frame(
         io,
@@ -354,7 +385,7 @@ pub(crate) async fn clientside(
     let (tag, frame) = if tag == ServerChallenge::TAG {
         let challenge: ServerChallenge = deserialize_frame(frame)?;
 
-        let client_info = ClientAuth::new(secret_key, &challenge);
+        let client_info = ClientAuth::new(secret_key, &challenge, relay_url);
         write_frame(io, client_info).await?;
 
         read_frame(io, &[ServerConfirmsAuth::TAG, ServerDeniesAuth::TAG]).await?
@@ -417,10 +448,56 @@ pub enum Mechanism {
 /// The return value [`SuccessfulAuthentication`] still needs to be resolved by calling
 /// [`SuccessfulAuthentication::authorize_if`] to finish the whole authorization protocol
 /// (otherwise the client won't be notified about auth success or failure).
+///
+/// Implements the [`ProtocolVersion::V1`] and [`ProtocolVersion::V2`] handshake, whose
+/// signature a malicious relay can replay to another relay. Use [`serverside_url_bound`]
+/// when [`ProtocolVersion::V3`] or later was negotiated.
+///
+/// [`ProtocolVersion::V1`]: crate::http::ProtocolVersion::V1
+/// [`ProtocolVersion::V2`]: crate::http::ProtocolVersion::V2
+/// [`ProtocolVersion::V3`]: crate::http::ProtocolVersion::V3
 #[cfg(feature = "server")]
+#[deprecated(
+    since = "1.6.0",
+    note = "Signatures from this handshake can be replayed to other relays. Negotiate relay protocol v3 and use `serverside_url_bound`"
+)]
 pub async fn serverside(
     io: &mut (impl BytesStreamSink + ExportKeyingMaterial),
     client_auth_header: Option<HeaderValue>,
+) -> Result<SuccessfulAuthentication, Error> {
+    serverside_inner(io, client_auth_header, None).await
+}
+
+/// Runs the server side of the handshaking protocol, binding it to this relay's URLs.
+///
+/// Use this when [`ProtocolVersion::V3`] or later was negotiated. Clients sign the
+/// challenge together with the relay URL they dialed, which must match one of `relay_urls`.
+///
+/// See the module documentation for an overview of the handshaking protocol.
+///
+/// If `client_auth_header` is present, this attempts to authenticate using TLS keying
+/// material to save a round trip. If that fails, it falls back to a challenge-response
+/// round trip.
+///
+/// The returned [`SuccessfulAuthentication`] must be resolved via
+/// [`SuccessfulAuthentication::authorize_if`] to notify the client and finish the handshake.
+///
+/// [`ProtocolVersion::V3`]: crate::http::ProtocolVersion::V3
+#[cfg(feature = "server")]
+pub async fn serverside_url_bound(
+    io: &mut (impl BytesStreamSink + ExportKeyingMaterial),
+    client_auth_header: Option<HeaderValue>,
+    relay_urls: &RelayUrls,
+) -> Result<SuccessfulAuthentication, Error> {
+    serverside_inner(io, client_auth_header, Some(relay_urls)).await
+}
+
+/// Runs the server side of the handshake, binding it to `relay_urls` when `Some`.
+#[cfg(feature = "server")]
+pub(crate) async fn serverside_inner(
+    io: &mut (impl BytesStreamSink + ExportKeyingMaterial),
+    client_auth_header: Option<HeaderValue>,
+    relay_urls: Option<&RelayUrls>,
 ) -> Result<SuccessfulAuthentication, Error> {
     if let Some(client_auth_header) = client_auth_header {
         let client_auth_bytes = data_encoding::BASE64URL_NOPAD
@@ -455,7 +532,11 @@ pub async fn serverside(
     let (_, frame) = read_frame(io, &[ClientAuth::TAG]).await?;
     let client_auth: ClientAuth = deserialize_frame(frame)?;
 
-    if let Err(err) = client_auth.verify(&challenge) {
+    let verified = match relay_urls {
+        None => client_auth.verify(&challenge, None),
+        Some(urls) => urls.verify(&client_auth, &challenge),
+    };
+    if let Err(err) = verified {
         trace!(?client_auth.public_key, ?err, "authentication failed");
         let denial = ServerDeniesAuth {
             reason: "signature invalid".into(),
@@ -503,9 +584,9 @@ impl SuccessfulAuthentication {
     }
     /// Completes the authorization protocol by notifying the client of success or failure.
     ///
-    /// After a client has been successfully authenticated via [`serverside`], the server must
-    /// decide whether to authorize the client (allow access) or deny it. This method sends
-    /// the authorization decision to the client and completes the handshake protocol.
+    /// After a client has been successfully authenticated via [`serverside_url_bound`], the
+    /// server must decide whether to authorize the client (allow access) or deny it. This method
+    /// sends the authorization decision to the client and completes the handshake protocol.
     ///
     /// # Arguments
     /// * `access` - Whether to grant access to the authenticated client
@@ -603,6 +684,89 @@ fn deserialize_frame<F: Frame + serde::de::DeserializeOwned>(frame: Bytes) -> Re
     })
 }
 
+/// Non-empty set of canonical URLs clients use to reach a relay.
+///
+/// From [`ProtocolVersion::V3`] on, clients sign the URL they dialed and the relay accepts
+/// signatures matching any URL in this set. URLs are normalized with
+/// [`RelayUrl::signature_canonical`], so `wss://` matches `https://` and default ports are
+/// ignored.
+///
+/// [`ProtocolVersion::V3`]: crate::http::ProtocolVersion::V3
+/// [`RelayUrl::signature_canonical`]: iroh_base::RelayUrl::signature_canonical
+#[cfg(feature = "server")]
+#[derive(Debug, Clone)]
+pub struct RelayUrls {
+    first: String,
+    rest: Vec<String>,
+}
+
+/// Error returned by [`RelayUrls::new`].
+#[cfg(feature = "server")]
+#[stack_error(derive, add_meta)]
+#[non_exhaustive]
+pub enum InvalidRelayUrls {
+    /// No URLs were provided.
+    #[error("No relay URLs given")]
+    Empty,
+    /// A URL could not be canonicalized (not an `http`, `https`, `ws`, or `wss` URL with a
+    /// valid host).
+    #[error("Unsupported relay URL {url}")]
+    Unsupported {
+        /// The unsupported URL.
+        url: iroh_base::RelayUrl,
+    },
+}
+
+#[cfg(feature = "server")]
+impl RelayUrls {
+    /// Canonicalizes and deduplicates `urls`, failing if empty or any URL is unsupported.
+    pub fn new(
+        urls: impl IntoIterator<Item = iroh_base::RelayUrl>,
+    ) -> Result<Self, InvalidRelayUrls> {
+        let mut canonical = Vec::new();
+        for url in urls {
+            let Some(url) = url.signature_canonical() else {
+                return Err(e!(InvalidRelayUrls::Unsupported { url }));
+            };
+            if !canonical.contains(&url) {
+                canonical.push(url);
+            }
+        }
+        let mut canonical = canonical.into_iter();
+        let first = canonical
+            .next()
+            .ok_or_else(|| e!(InvalidRelayUrls::Empty))?;
+        Ok(Self {
+            first,
+            rest: canonical.collect(),
+        })
+    }
+
+    /// Returns the URLs in canonical form.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.first)
+            .chain(&self.rest)
+            .map(String::as_str)
+    }
+
+    /// Verifies that `client_auth` signed `challenge` for at least one URL in this set.
+    fn verify(
+        &self,
+        client_auth: &ClientAuth,
+        challenge: &ServerChallenge,
+    ) -> Result<(), Box<VerificationError>> {
+        let first = client_auth.verify(challenge, Some(&self.first));
+        if first.is_ok() {
+            return first;
+        }
+        self.rest
+            .iter()
+            .map(|url| client_auth.verify(challenge, Some(url)))
+            .find(Result::is_ok)
+            .unwrap_or(first)
+    }
+}
+
 #[cfg(all(test, feature = "server"))]
 mod tests {
     use bytes::BytesMut;
@@ -615,7 +779,8 @@ mod tests {
     use tracing::{Instrument, info_span};
 
     use super::{
-        ClientAuth, KeyMaterialClientAuth, Mechanism, ServerChallenge, ServerConfirmsAuth,
+        ClientAuth, KeyMaterialClientAuth, Mechanism, RelayUrls, ServerChallenge,
+        ServerConfirmsAuth,
     };
     use crate::{ExportKeyingMaterial, server::Access};
 
@@ -702,6 +867,30 @@ mod tests {
         server_shared_secret: Option<u64>,
         restricted_to: Option<PublicKey>,
     ) -> (Result<ServerConfirmsAuth>, Result<(PublicKey, Mechanism)>) {
+        simulate_versioned_handshake(
+            secret_key,
+            client_shared_secret,
+            server_shared_secret,
+            restricted_to,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Simulates a handshake in which the client uses v3 if `client_url` is `Some` and the
+    /// server uses v3 if `server_urls` is `Some`. Otherwise, each side runs the v2 handshake.
+    async fn simulate_versioned_handshake(
+        secret_key: &SecretKey,
+        client_shared_secret: Option<u64>,
+        server_shared_secret: Option<u64>,
+        restricted_to: Option<PublicKey>,
+        client_url: Option<&str>,
+        server_urls: Option<&[&str]>,
+    ) -> (Result<ServerConfirmsAuth>, Result<(PublicKey, Mechanism)>) {
+        let client_url = client_url.map(canonical);
+        let relay_urls = server_urls
+            .map(|urls| RelayUrls::new(urls.iter().map(|url| url.parse().unwrap())).unwrap());
         let (client, server) = tokio::io::duplex(1024);
 
         let mut client_io = Framed::new(client, LengthDelimitedCodec::new())
@@ -719,16 +908,21 @@ mod tests {
             .map(KeyMaterialClientAuth::into_header_value);
 
         n0_future::future::zip(
-            async {
-                super::clientside(&mut client_io, secret_key)
+            // Move `client_io` in so it drops and closes on client completion or error.
+            async move {
+                super::clientside(&mut client_io, secret_key, client_url.as_deref())
                     .await
                     .context("clientside")
             }
             .instrument(info_span!("clientside")),
             async {
-                let auth_n = super::serverside(&mut server_io, client_auth_header)
-                    .await
-                    .context("serverside")?;
+                let auth_n = match &relay_urls {
+                    Some(urls) => {
+                        super::serverside_url_bound(&mut server_io, client_auth_header, urls).await
+                    }
+                    None => super::serverside_inner(&mut server_io, client_auth_header, None).await,
+                }
+                .context("serverside")?;
                 let mechanism = auth_n.mechanism;
                 let is_authorized = match restricted_to.is_none_or(|key| key == auth_n.client_key) {
                     true => Access::Allow,
@@ -845,7 +1039,7 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
         let challenge = ServerChallenge::new(&mut rng);
-        let client_auth = ClientAuth::new(&secret_key, &challenge);
+        let client_auth = ClientAuth::new(&secret_key, &challenge, None);
 
         let bytes = postcard::to_allocvec(&client_auth).anyerr()?;
         let decoded: ClientAuth = postcard::from_bytes(&bytes).anyerr()?;
@@ -883,8 +1077,8 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
         let challenge = ServerChallenge::new(&mut rng);
-        let client_auth = ClientAuth::new(&secret_key, &challenge);
-        assert!(client_auth.verify(&challenge).is_ok());
+        let client_auth = ClientAuth::new(&secret_key, &challenge, None);
+        assert!(client_auth.verify(&challenge, None).is_ok());
 
         Ok(())
     }
@@ -901,5 +1095,163 @@ mod tests {
         assert!(client_auth.verify(&io).is_ok());
 
         Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_handshake_v3_via_challenge() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        let (client, server) = simulate_versioned_handshake(
+            &secret_key,
+            None,
+            None,
+            None,
+            Some("https://relay.example.com/"),
+            Some(&["https://other.example.com/", "wss://Relay.Example.com.:443"]),
+        )
+        .await;
+        client?;
+        let (public_key, auth) = server?;
+        assert_eq!(public_key, secret_key.public());
+        assert_eq!(auth, Mechanism::SignedChallenge);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_handshake_v3_via_shared_secrets() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        let (client, server) = simulate_versioned_handshake(
+            &secret_key,
+            Some(42),
+            Some(42),
+            None,
+            Some("https://relay.example.com/"),
+            Some(&["https://relay.example.com/"]),
+        )
+        .await;
+        client?;
+        let (_, auth) = server?;
+        assert_eq!(auth, Mechanism::SignedKeyMaterial);
+        Ok(())
+    }
+
+    /// When TLS keying material differs (e.g. behind a TLS-terminating proxy), the handshake
+    /// falls back to the v3 challenge.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_handshake_v3_mismatching_shared_secrets() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        let (client, server) = simulate_versioned_handshake(
+            &secret_key,
+            Some(10),
+            Some(99),
+            None,
+            Some("https://relay.example.com/"),
+            Some(&["https://relay.example.com/"]),
+        )
+        .await;
+        client?;
+        let (_, auth) = server?;
+        assert_eq!(auth, Mechanism::SignedChallenge);
+
+        let (client, server) = simulate_versioned_handshake(
+            &secret_key,
+            Some(10),
+            Some(99),
+            None,
+            Some("https://malicious.example.com/"),
+            Some(&["https://relay.example.com/"]),
+        )
+        .await;
+        assert!(client.is_err());
+        assert!(server.is_err());
+        Ok(())
+    }
+
+    /// A malicious relay forwards our challenge to a client that dialed it and replays the
+    /// client's signature here. Verification fails because the client signed the malicious
+    /// relay's URL.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_handshake_v3_rejects_signature_for_other_relay() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        let (client, server) = simulate_versioned_handshake(
+            &secret_key,
+            None,
+            None,
+            None,
+            Some("https://malicious.example.com/"),
+            Some(&["https://relay.example.com/"]),
+        )
+        .await;
+        assert!(client.is_err());
+        assert!(server.is_err());
+        Ok(())
+    }
+
+    /// Without explicit version framing inside the handshake, a client/server version
+    /// mismatch fails verification rather than falling back to an unbound signature.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_handshake_version_mismatch_fails() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        for (client_url, server_urls) in [
+            (Some("https://relay.example.com/"), None),
+            (None, Some(&["https://relay.example.com/"][..])),
+        ] {
+            let (client, server) = simulate_versioned_handshake(
+                &secret_key,
+                None,
+                None,
+                None,
+                client_url,
+                server_urls,
+            )
+            .await;
+            assert!(client.is_err());
+            assert!(server.is_err());
+        }
+        Ok(())
+    }
+
+    fn canonical(url: &str) -> String {
+        url.parse::<iroh_base::RelayUrl>()
+            .unwrap()
+            .signature_canonical()
+            .unwrap()
+    }
+
+    /// Bound (v3) signatures only verify for the exact canonical relay URL, and unbound (v2)
+    /// signatures do not verify under v3.
+    #[test]
+    fn test_challenge_verification_binds_url() {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        let challenge = ServerChallenge::new(&mut rng);
+        let relay = canonical("https://relay.example.com/");
+
+        let bound = ClientAuth::new(&secret_key, &challenge, Some(&relay));
+        assert!(bound.verify(&challenge, Some(&relay)).is_ok());
+        assert!(bound.verify(&challenge, None).is_err());
+        for other in [
+            "http://relay.example.com/",
+            "https://relay.example.com:8443/",
+            "https://relay.example.com/other/",
+            "https://other.example.com/",
+        ] {
+            assert!(
+                bound.verify(&challenge, Some(&canonical(other))).is_err(),
+                "{other}"
+            );
+        }
+
+        let unbound = ClientAuth::new(&secret_key, &challenge, None);
+        assert!(unbound.verify(&challenge, Some(&relay)).is_err());
     }
 }

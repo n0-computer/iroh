@@ -140,6 +140,7 @@ pub struct Builder {
     addr_filter: Option<AddrFilter>,
     proxy_url: Option<Url>,
     ca_tls_config: Option<CaTlsConfig>,
+    min_relay_protocol_version: crate::RelayProtocolVersion,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
     transports: Vec<TransportConfig>,
@@ -208,6 +209,7 @@ impl Builder {
             addr_filter: None,
             proxy_url: None,
             ca_tls_config: None,
+            min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
@@ -273,6 +275,7 @@ impl Builder {
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
             proxy_url: self.proxy_url,
+            min_relay_protocol_version: self.min_relay_protocol_version,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             server_config,
@@ -582,6 +585,32 @@ impl Builder {
                     .retain(|t| !matches!(t, TransportConfig::Relay { .. }));
             }
         }
+        self
+    }
+
+    /// Sets the minimum relay protocol version allowed during negotiation.
+    ///
+    /// Defaults to [`RelayProtocolVersion::OLDEST`](crate::RelayProtocolVersion::OLDEST).
+    /// Older protocol versions may have weaker security or fewer features: before
+    /// [`RelayProtocolVersion::V3`](crate::RelayProtocolVersion::V3), for example, a
+    /// malicious relay this endpoint connects to can replay its handshake signature to
+    /// another relay and disconnect it there.
+    ///
+    /// Raising the minimum prevents connecting to relays that do not support it (v3 requires
+    /// iroh-relay 1.6.0 or later with relay URLs configured), including the home relays of
+    /// remote endpoints this endpoint dials.
+    ///
+    /// ```no_run
+    /// # #[cfg(with_crypto_provider)]
+    /// # {
+    /// use iroh::{Endpoint, RelayProtocolVersion, endpoint::presets};
+    ///
+    /// let builder =
+    ///     Endpoint::builder(presets::N0).min_relay_protocol_version(RelayProtocolVersion::V3);
+    /// # }
+    /// ```
+    pub fn min_relay_protocol_version(mut self, version: crate::RelayProtocolVersion) -> Self {
+        self.min_relay_protocol_version = version;
         self
     }
 
