@@ -332,6 +332,60 @@ mod tests {
 
     #[tokio::test]
     #[traced_test]
+    async fn future_dated_packet_is_not_kept_past_eviction() -> Result {
+        let dir = tempfile::tempdir()?;
+        let options = Options {
+            eviction: Duration::from_millis(100),
+            eviction_interval: Duration::from_millis(100),
+            max_batch_time: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let server =
+            Server::spawn_for_tests_with_options(dir.path(), None, Some(options), None).await?;
+        let pkarr_relay = {
+            let mut url = server.http_url().expect("http is bound");
+            url.set_path("/pkarr");
+            url
+        };
+        let tls_config = CaTlsConfig::default()
+            .client_config(default_provider())
+            .expect("infallible");
+        let pkarr = PkarrRelayClient::new(pkarr_relay, tls_config, DnsResolver::default());
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        let current = SignedPacket::from_txt_strings(&secret_key, "_iroh", ["relay=a"], 30)?;
+        let encoded = current.encoded_packet();
+        let timestamp = u64::MAX;
+        let mut signable = format!("3:seqi{timestamp}e1:v{}:", encoded.len()).into_bytes();
+        signable.extend_from_slice(encoded);
+        let mut raw = secret_key.public().as_bytes().to_vec();
+        raw.extend_from_slice(&secret_key.sign(&signable).to_bytes());
+        raw.extend_from_slice(&timestamp.to_be_bytes());
+        raw.extend_from_slice(encoded);
+        let future_dated = SignedPacket::from_bytes(&raw).anyerr()?;
+        pkarr.publish(&future_dated).await.ok();
+
+        let control = random_signed_packet(&mut rng)?;
+        pkarr.publish(&control).await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pkarr.resolve(control.public_key()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        assert!(
+            pkarr.resolve(secret_key.public()).await.is_err(),
+            "a packet dated {timestamp} us outlived the eviction of a current one"
+        );
+
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
     #[ignore = "flaky"]
     async fn integration_mainline() -> Result {
         let dir = tempfile::tempdir()?;
