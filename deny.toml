@@ -27,4 +27,5 @@ ignore = [
 ]
 
 [sources]
-allow-git = []
+allow-git = [
+]
