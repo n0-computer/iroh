@@ -4970,8 +4970,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-rustls-acme"
-version = "0.10.0"
-source = "git+https://github.com/n0-computer/tokio-rustls-acme?branch=main#40a1a067d125a81d5fcfbdadb11370a86ff4b471"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2e2a210c9601ec39aded15a23beba9b2a7be8a41b6615798a20892cac3562e8"
 dependencies = [
  "async-trait",
  "axum-server",
