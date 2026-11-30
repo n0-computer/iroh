@@ -290,6 +290,7 @@ impl IpNetworkChangeSender {
 #[pin_project]
 pub(super) struct IpSender {
     config: Config,
+    // TODO: remove once netwatch's `UdpSender` reports its own `max_transmit_segments`.
     socket: Arc<UdpSocket>,
     #[pin]
     sender: UdpSender,
