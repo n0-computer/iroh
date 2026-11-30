@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc, time:
 
 use hickory_server::proto::{
     ProtoError,
-    rr::{Name, RecordSet, RecordType, RrKey},
+    rr::{LowerName, Name, RecordSet, RecordType, RrKey},
 };
 use iroh_dns::pkarr::{SignedPacket, SignedPacketVerifyError, Timestamp};
 use lru::LruCache;
@@ -28,6 +28,17 @@ mod signed_packets;
 const DEFAULT_CACHE_CAPACITY: usize = 1024 * 1024;
 /// Default TTL for DHT cache entries
 const DHT_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// The answer of the pkarr zones to a DNS query.
+#[derive(Debug)]
+pub(crate) enum ZoneLookup {
+    /// The records of the queried name and type.
+    Found(Arc<RecordSet>),
+    /// The name exists, but has no records of the queried type.
+    NoData,
+    /// The name does not exist.
+    NxDomain,
+}
 
 /// Where a new pkarr packet comes from
 pub(crate) enum PacketSource {
@@ -101,18 +112,19 @@ impl ZoneStore {
         pubkey: &PublicKeyBytes,
         name: &Name,
         record_type: RecordType,
-    ) -> Result<Option<Arc<RecordSet>>> {
+    ) -> Result<ZoneLookup> {
         trace!("store resolve");
 
         // Check cache first (short lock scope)
         {
             let mut cache = self.cache.lock().await;
-            if let Some(rset) = cache.resolve(pubkey, name, record_type) {
+            // A miss in a cached zone falls through, because the store may hold a newer packet.
+            if let Some(ZoneLookup::Found(rset)) = cache.resolve(pubkey, name, record_type) {
                 debug!(
                     len = rset.records_without_rrsigs().count(),
                     "resolved from cache"
                 );
-                return Ok(Some(rset));
+                return Ok(ZoneLookup::Found(rset));
             }
         }
 
@@ -122,16 +134,20 @@ impl ZoneStore {
             let mut cache = self.cache.lock().await;
             let result = cache.insert_and_resolve(&packet, name, record_type);
             return match result {
-                Ok(Some(rset)) => {
+                Ok(Some(ZoneLookup::Found(rset))) => {
                     debug!(
                         len = rset.records_without_rrsigs().count(),
                         "resolved from store"
                     );
-                    Ok(Some(rset))
+                    Ok(ZoneLookup::Found(rset))
+                }
+                Ok(Some(lookup)) => {
+                    debug!(?lookup, "resolved to zone, but no matching records in zone");
+                    Ok(lookup)
                 }
                 Ok(None) => {
                     debug!("resolved to zone, but no matching records in zone");
-                    Ok(None)
+                    Ok(ZoneLookup::NxDomain)
                 }
                 Err(err) => {
                     warn!("failed to retrieve zone after inserting in cache: {err:#?}");
@@ -155,7 +171,7 @@ impl ZoneStore {
             }
             debug!("DHT resolve failed");
         }
-        Ok(None)
+        Ok(ZoneLookup::NxDomain)
     }
 
     /// Get the latest signed packet for a pubkey.
@@ -234,7 +250,7 @@ impl ZoneCache {
         pubkey: &PublicKeyBytes,
         name: &Name,
         record_type: RecordType,
-    ) -> Option<Arc<RecordSet>> {
+    ) -> Option<ZoneLookup> {
         let zone = if let Some(zone) = self.cache.get(pubkey) {
             trace!("cache hit {}", pubkey.to_z32());
             zone
@@ -243,7 +259,7 @@ impl ZoneCache {
             trace!("dht cache hit {}", pubkey.to_z32());
             zone
         };
-        zone.resolve(name, record_type)
+        Some(zone.resolve(name, record_type))
     }
 
     fn insert_and_resolve(
@@ -251,7 +267,7 @@ impl ZoneCache {
         signed_packet: &SignedPacket,
         name: &Name,
         record_type: RecordType,
-    ) -> Result<Option<Arc<RecordSet>>> {
+    ) -> Result<Option<ZoneLookup>> {
         let pubkey = PublicKeyBytes::from_signed_packet(signed_packet);
         self.insert(signed_packet)?;
         Ok(self.resolve(&pubkey, name, record_type))
@@ -262,7 +278,7 @@ impl ZoneCache {
         signed_packet: &SignedPacket,
         name: &Name,
         record_type: RecordType,
-    ) -> Result<Option<Arc<RecordSet>>> {
+    ) -> Result<ZoneLookup> {
         let pubkey = PublicKeyBytes::from_signed_packet(signed_packet);
         let zone = CachedZone::from_signed_packet(signed_packet).anyerr()?;
         let res = zone.resolve(name, record_type);
@@ -328,10 +344,19 @@ impl CachedZone {
         self.timestamp > signed_packet.timestamp()
     }
 
-    fn resolve(&self, name: &Name, record_type: RecordType) -> Option<Arc<RecordSet>> {
+    fn resolve(&self, name: &Name, record_type: RecordType) -> ZoneLookup {
         trace!(name=%name, typ=%record_type, "resolve in zone");
         let key = RrKey::new(name.into(), record_type);
-        self.records.get(&key).cloned()
+        if let Some(rset) = self.records.get(&key) {
+            return ZoneLookup::Found(rset.clone());
+        }
+        // A name with records of other types, or with names below it, exists (RFC 8020).
+        let name = LowerName::from(name);
+        if self.records.keys().any(|key| name.zone_of(key.name())) {
+            ZoneLookup::NoData
+        } else {
+            ZoneLookup::NxDomain
+        }
     }
 }
 
