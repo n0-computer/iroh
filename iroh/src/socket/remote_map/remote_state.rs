@@ -1000,7 +1000,7 @@ impl State {
         path: &noq::Path,
     ) -> Option<transports::FourTuple> {
         let mapped_path = path.network_path().ok()?;
-        // Relay paths created on receive are evictable; pin them until this actor stops.
+        // Relay paths created on receive are evictable. Pin them until this actor stops.
         let network_path = self
             .mapped_addrs
             .to_pinned_transport_tuple(&mapped_path, &self.endpoint_id)?;

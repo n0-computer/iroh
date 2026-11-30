@@ -781,8 +781,8 @@ impl ActiveRelayActor {
                 {
                     // Avoid map lookup with high throughput single peer.
                     state.last_packet_src = Some(remote_endpoint_id);
-                    // Cap `endpoints_present` since the relay controls `remote_endpoint_id`;
-                    // omitting a peer beyond the cap only skips preferring this relay as a
+                    // Cap `endpoints_present` since the relay controls `remote_endpoint_id`.
+                    // Omitting a peer beyond the cap only skips preferring this relay as a
                     // send-side heuristic.
                     if state.endpoints_present.len() < MAX_ENDPOINTS_PRESENT {
                         state.endpoints_present.insert(remote_endpoint_id);

@@ -56,6 +56,18 @@ pub(crate) const DEFAULT_FAKE_ADDR: SocketAddrV6 = SocketAddrV6::new(
 /// involve ports, so we use a dummy fixed port when creating socket addresses.
 const MAPPED_PORT: u16 = 12345;
 
+/// Maximum number of unpinned entries per relay in a [`RelayAddrMap`].
+///
+/// Bounding per relay ensures a relay forging source IDs can only evict unpinned entries
+/// from its own traffic.
+const MAX_UNPINNED_PER_RELAY: usize = 1024;
+
+/// Maximum number of relays with unpinned entries in a [`RelayAddrMap`].
+///
+/// Adding a relay beyond this limit evicts all unpinned entries of the least recently used
+/// relay, bounding entries left behind by relays we are no longer connected to.
+const MAX_UNPINNED_RELAYS: usize = 64;
+
 /// Generic mapped address.
 ///
 /// Allows implementing [`AddrMap`].
@@ -347,7 +359,7 @@ where
         match inner.addrs.get(key) {
             Some(addr) => *addr,
             None => {
-                let addr = generate_unique(&inner.lookup);
+                let addr = generate_unique_addr(&inner.lookup);
                 inner.addrs.insert(key.clone(), addr);
                 inner.lookup.insert(addr, key.clone());
                 trace!(?addr, ?key, "generated new addr");
@@ -392,7 +404,7 @@ impl<K, V> Default for AddrMapInner<K, V> {
 ///
 /// It's important these are generated randomly and not a counter in order to be
 /// unpredictable from the outside.
-fn generate_unique<V: MappedAddr + Eq + Hash, K>(lookup: &FxHashMap<V, K>) -> V {
+fn generate_unique_addr<V: MappedAddr + Eq + Hash, K>(lookup: &FxHashMap<V, K>) -> V {
     loop {
         let candidate = V::generate();
         if !lookup.contains_key(&candidate) {
@@ -400,18 +412,6 @@ fn generate_unique<V: MappedAddr + Eq + Hash, K>(lookup: &FxHashMap<V, K>) -> V 
         }
     }
 }
-
-/// Maximum number of unpinned entries per relay in a [`RelayAddrMap`].
-///
-/// Bounding per relay ensures a relay forging source IDs can only evict unpinned entries
-/// from its own traffic.
-const MAX_UNPINNED_PER_RELAY: usize = 1024;
-
-/// Maximum number of relays with unpinned entries in a [`RelayAddrMap`].
-///
-/// Adding a relay beyond this limit evicts all unpinned entries of the least recently used
-/// relay, bounding entries left behind by relays we are no longer connected to.
-const MAX_UNPINNED_RELAYS: usize = 64;
 
 /// A bi-directional map between `(RelayUrl, EndpointId)` and [`RelayMappedAddr`].
 ///
@@ -564,7 +564,7 @@ struct RelayEntry {
 struct UnpinnedQueue {
     /// Queued `(key, seq)` records from oldest to newest.
     ///
-    /// May contain stale records; see [`RelayEntry::queued`].
+    /// May contain stale records, see [`RelayEntry::queued`].
     records: VecDeque<((RelayUrl, EndpointId), u64)>,
     /// Sequence number of the most recently pushed record.
     pushed: u64,
@@ -640,7 +640,7 @@ impl RelayEntries {
     /// The caller must immediately either pin or enqueue a new entry.
     fn get_or_insert(&mut self, key: &(RelayUrl, EndpointId)) -> &mut RelayEntry {
         self.addrs.entry(key.clone()).or_insert_with(|| {
-            let addr = generate_unique(&self.lookup);
+            let addr = generate_unique_addr(&self.lookup);
             self.lookup.insert(addr, key.clone());
             trace!(?addr, ?key, "generated new addr");
             RelayEntry { addr, queued: None }
@@ -677,34 +677,31 @@ impl RelayEntries {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use iroh_base::SecretKey;
 
     use super::*;
 
-    const MAX: u64 = MAX_UNPINNED_PER_RELAY as u64;
-    const RELAYS: u8 = MAX_UNPINNED_RELAYS as u8;
-
-    fn id(i: u64) -> EndpointId {
+    fn id(i: usize) -> EndpointId {
         let mut bytes = [0u8; 32];
-        bytes[..8].copy_from_slice(&i.to_le_bytes());
+        bytes[..size_of::<usize>()].copy_from_slice(&i.to_le_bytes());
         SecretKey::from_bytes(&bytes).public()
     }
 
-    fn url(relay: u8) -> RelayUrl {
+    fn url(relay: usize) -> RelayUrl {
         format!("https://relay{relay}.example")
             .parse()
             .expect("valid url")
     }
 
-    fn key(relay: u8, i: u64) -> (RelayUrl, EndpointId) {
+    fn key(relay: usize, i: usize) -> (RelayUrl, EndpointId) {
         (url(relay), id(i))
     }
 
     /// Inserts `n` unpinned entries for distinct endpoints on `relay`.
-    fn flood(map: &RelayAddrMap, relay: u8, n: u64) -> Vec<RelayMappedAddr> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1_000_000);
+    fn flood(map: &RelayAddrMap, relay: usize, n: usize) -> Vec<RelayMappedAddr> {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1_000_000);
         (0..n)
             .map(|_| {
                 let i = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -745,7 +742,7 @@ mod tests {
         map.pin_addr(&received, &id(1));
         let other_relay = map.get_unpinned(&key(1, 2));
 
-        let flood = flood(&map, 0, 3 * MAX);
+        let flood = flood(&map, 0, 3 * MAX_UNPINNED_PER_RELAY);
 
         assert_eq!(map.lookup(&pinned), Some(key(0, 0)));
         assert_eq!(map.lookup(&received), Some(key(0, 1)));
@@ -762,7 +759,7 @@ mod tests {
         let map = RelayAddrMap::default();
         let addr = map.get_unpinned(&key(0, 1));
         assert_eq!(map.get_pinned(&key(0, 1)), addr);
-        flood(&map, 0, 2 * MAX);
+        flood(&map, 0, 2 * MAX_UNPINNED_PER_RELAY);
         assert_eq!(map.lookup(&addr), Some(key(0, 1)));
     }
 
@@ -774,7 +771,7 @@ mod tests {
         // A relay labelled id(2)'s path as id(1).
         assert_eq!(map.pin_addr(&addr, &id(2)), None);
         assert!(map.inner.lock().unwrap().entries.pinned.is_empty());
-        flood(&map, 0, MAX);
+        flood(&map, 0, MAX_UNPINNED_PER_RELAY);
         assert_eq!(map.lookup(&addr), None);
         assert_eq!(map.pin_addr(&addr, &id(1)), None, "evicted");
     }
@@ -796,7 +793,7 @@ mod tests {
         // Created on receive, then registered as a path by the actor of id(1).
         let received = map.get_unpinned(&key(0, 1));
         map.pin_addr(&received, &id(1));
-        flood(&map, 0, MAX - 1);
+        flood(&map, 0, MAX_UNPINNED_PER_RELAY - 1);
         let pinned = map.get_pinned(&key(1, 1));
         let other = map.get_pinned(&key(0, 2));
 
@@ -805,7 +802,7 @@ mod tests {
         assert_eq!(map.lookup(&received), Some(key(0, 1)));
         assert_eq!(map.lookup(&pinned), Some(key(1, 1)));
 
-        flood(&map, 0, MAX - 1);
+        flood(&map, 0, MAX_UNPINNED_PER_RELAY - 1);
         assert_eq!(map.lookup(&received), Some(key(0, 1)));
         flood(&map, 0, 1);
         assert_eq!(map.lookup(&received), None);
@@ -826,12 +823,12 @@ mod tests {
     #[test]
     fn test_unpin_does_not_add_relays() {
         let map = RelayAddrMap::default();
-        let addrs: Vec<_> = (0..RELAYS)
-            .map(|relay| map.get_unpinned(&key(relay, relay as u64)))
+        let addrs: Vec<_> = (0..MAX_UNPINNED_RELAYS)
+            .map(|relay| map.get_unpinned(&key(relay, relay)))
             .collect();
         // Pinned entries on relays that have no unpinned queue yet.
         let candidates: Vec<_> = (0..10)
-            .map(|i| map.get_pinned(&key(RELAYS + i, 500)))
+            .map(|i| map.get_pinned(&key(MAX_UNPINNED_RELAYS + i, 500)))
             .collect();
 
         map.unpin_endpoint(&id(500));
@@ -846,13 +843,13 @@ mod tests {
         let map = RelayAddrMap::default();
         let unpinned = map.get_unpinned(&key(0, 0));
         map.get_pinned(&key(0, 1));
-        for relay in 1..RELAYS {
-            map.get_unpinned(&key(relay, relay as u64 + 100));
+        for relay in 1..MAX_UNPINNED_RELAYS {
+            map.get_unpinned(&key(relay, relay + 100));
         }
         // Receive traffic on the pinned entry refreshes relay 0.
         map.get_unpinned(&key(0, 1));
 
-        map.get_unpinned(&key(RELAYS, 1000));
+        map.get_unpinned(&key(MAX_UNPINNED_RELAYS, 1000));
         assert_eq!(map.lookup(&unpinned), Some(key(0, 0)));
     }
 
@@ -862,7 +859,7 @@ mod tests {
     fn test_used_unpinned_entry_is_requeued() {
         let map = RelayAddrMap::default();
         let addr = map.get_unpinned(&key(0, 1));
-        for i in 0..3 * MAX {
+        for i in 0..3 * MAX_UNPINNED_PER_RELAY {
             map.get_unpinned(&key(0, 100 + i));
             assert_eq!(map.get_unpinned(&key(0, 1)), addr);
         }
@@ -876,20 +873,20 @@ mod tests {
         // A relay with a handshake in flight.
         let handshake = map.get_unpinned(&key(0, 0));
         // An actor that pinned entries on relays without receive traffic stops.
-        for relay in 1..RELAYS {
+        for relay in 1..MAX_UNPINNED_RELAYS {
             map.get_pinned(&key(relay, 500));
         }
         map.unpin_endpoint(&id(500));
         {
             let inner = map.inner.lock().unwrap();
             assert_eq!(inner.queues.len(), MAX_UNPINNED_RELAYS);
-            for relay in 1..RELAYS {
+            for relay in 1..MAX_UNPINNED_RELAYS {
                 assert_eq!(inner.queues[&url(relay)].last_used, 0);
             }
         }
 
         // Traffic from a new relay evicts one of the silent relays, not the active one.
-        map.get_unpinned(&key(RELAYS, 1000));
+        map.get_unpinned(&key(MAX_UNPINNED_RELAYS, 1000));
         assert_eq!(map.lookup(&handshake), Some(key(0, 0)));
     }
 
@@ -901,7 +898,7 @@ mod tests {
         let addr = map.get_unpinned(&key(0, 1));
         // Pin and later unpin: the first record becomes stale once the second is pushed.
         map.get_pinned(&key(0, 1));
-        flood(&map, 0, MAX - 1);
+        flood(&map, 0, MAX_UNPINNED_PER_RELAY - 1);
         // Requeueing overflows the queue and pops the stale record.
         map.unpin_endpoint(&id(1));
         assert_eq!(map.lookup(&addr), Some(key(0, 1)));
@@ -915,13 +912,13 @@ mod tests {
         let map = RelayAddrMap::default();
         let first = map.get_unpinned(&key(0, 0));
         let second = map.get_unpinned(&key(1, 1));
-        let rest: Vec<_> = (2..RELAYS)
-            .map(|relay| map.get_unpinned(&key(relay, relay as u64)))
+        let rest: Vec<_> = (2..MAX_UNPINNED_RELAYS)
+            .map(|relay| map.get_unpinned(&key(relay, relay)))
             .collect();
         // Refresh relay 0 so relay 1 becomes the least recently used.
         map.get_unpinned(&key(0, 0));
 
-        let new = map.get_unpinned(&key(RELAYS, 1000));
+        let new = map.get_unpinned(&key(MAX_UNPINNED_RELAYS, 1000));
         assert_eq!(map.lookup(&first), Some(key(0, 0)));
         assert_eq!(
             map.lookup(&second),
