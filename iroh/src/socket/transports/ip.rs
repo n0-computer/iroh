@@ -257,7 +257,6 @@ impl IpTransport {
         let sender = self.socket.clone().create_sender();
         IpSender {
             config: self.config,
-            socket: self.socket.clone(),
             sender,
             metrics: self.metrics.clone(),
         }
@@ -290,8 +289,6 @@ impl IpNetworkChangeSender {
 #[pin_project]
 pub(super) struct IpSender {
     config: Config,
-    // TODO: remove once netwatch's `UdpSender` reports its own `max_transmit_segments`.
-    socket: Arc<UdpSocket>,
     #[pin]
     sender: UdpSender,
     metrics: Arc<SocketMetrics>,
@@ -299,7 +296,7 @@ pub(super) struct IpSender {
 
 impl IpSender {
     pub(super) fn max_transmit_segments(&self) -> NonZeroUsize {
-        self.socket.max_gso_segments()
+        self.sender.max_transmit_segments()
     }
 
     pub(super) fn is_valid_send_addr(&self, src: Option<IpAddr>, dst: &SocketAddr) -> bool {
