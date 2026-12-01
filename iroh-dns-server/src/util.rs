@@ -176,7 +176,8 @@ mod tests {
     #[test]
     fn record_set_append_origin_does_not_compare_records() -> Result<(), ProtoError> {
         let name = Name::from_ascii("_iroh")?;
-        let rdata = RData::TXT(TXT::new(vec!["relay=https://example.com".to_string()]));
+        let rdata =
+            RData::TXT(TXT::try_from("relay=https://example.com".to_string()).expect("valid TXT"));
         let record = Record::from_rdata(name.clone(), 30, rdata);
         let mut input = RecordSet::with_ttl(name, RecordType::TXT, 30);
         input.set_records(vec![record.clone(), record]);
@@ -195,7 +196,7 @@ mod tests {
             (30, "relay=https://example.com"),
             (60, "addr=192.0.2.1:4433"),
         ] {
-            let rdata = RData::TXT(TXT::new(vec![value.to_string()]));
+            let rdata = RData::TXT(TXT::try_from(value.to_string()).expect("valid TXT"));
             input.insert(Record::from_rdata(name.clone(), ttl, rdata), 0);
         }
 
