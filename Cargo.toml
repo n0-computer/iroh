@@ -58,7 +58,3 @@ trait_method_marked_deprecated = { required-update = "minor" }
 type_associated_const_marked_deprecated = { required-update = "minor" }
 type_marked_deprecated = { required-update = "minor" }
 type_method_marked_deprecated = { required-update = "minor"}
-
-# TODO: remove once netwatch with `UdpSender::max_transmit_segments` is released.
-[patch.crates-io]
-netwatch = { git = "https://github.com/n0-computer/net-tools", rev = "9648f51114e2cbd8d3a616cab63d5d43d86cc24c" }
