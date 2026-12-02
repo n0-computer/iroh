@@ -3,6 +3,13 @@
 All notable changes to iroh-base will be documented in this file.
 
 <!-- git-cliff: end of header -->
+## [1.6.0](https://github.com/n0-computer/iroh/compare/v1.5.0..v1.6.0) - 2026-12-02
+
+### ⛰️  Features
+
+- *(iroh, iroh-relay)* Add relay protocol v3 binding the handshake to the relay URL - ([d8673c6](https://github.com/n0-computer/iroh/commit/d8673c65d4a6abe35d4e441662851adc057b6345))
+
+
 ## [1.5.0](https://github.com/n0-computer/iroh/compare/v1.4.2..1.5.0) - 2026-11-19
 
 ### ⛰️  Features
