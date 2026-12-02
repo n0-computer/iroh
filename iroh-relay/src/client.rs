@@ -67,6 +67,20 @@ pub enum ConnectError {
         server_version.as_deref().unwrap_or("<empty>")
     )]
     BadVersionHeader { server_version: Option<String> },
+    /// The relay server supports none of the protocol versions the client offered.
+    ///
+    /// The client offers the versions at or above [`ClientBuilder::min_protocol_version`].
+    /// Relay servers reject a client offering none of their versions with HTTP 426 Upgrade
+    /// Required since iroh-relay 1.6.0. Older relays reject it with HTTP 400 instead, which
+    /// surfaces as an unspecific [`ConnectError::Websocket`].
+    ///
+    /// `wasm_browser` builds also surface this error as [`ConnectError::Websocket`],
+    /// because the browser WebSocket API hides the HTTP status.
+    #[error(
+        "Relay server supports none of the offered protocol versions: {}",
+        ProtocolVersion::join(ProtocolVersion::at_least(*min_version))
+    )]
+    NoCommonProtocolVersion { min_version: ProtocolVersion },
     #[error("Authorization token set to a string that is not a valid HTTP header value")]
     InvalidAuthToken,
     #[error(transparent)]
@@ -252,7 +266,8 @@ impl ClientBuilder {
     /// Sets the minimum relay protocol version allowed during negotiation.
     ///
     /// Defaults to [`ProtocolVersion::OLDEST`]. Only versions at or above `version` are
-    /// offered, and connecting fails if the server selects anything older.
+    /// offered, and connecting fails if the server selects anything older. A relay server
+    /// supporting none of them fails with [`ConnectError::NoCommonProtocolVersion`].
     ///
     /// Requiring [`ProtocolVersion::V3`] prevents a malicious relay from replaying this
     /// client's handshake signature to another relay, but prevents connecting to relays
@@ -311,6 +326,7 @@ impl ClientBuilder {
         use http::header::{AUTHORIZATION, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
         use n0_error::StdResultExt;
         use tls::MaybeTlsStreamBuilder;
+        use tokio_websockets::upgrade;
 
         use crate::{
             http::CLIENT_AUTH_HEADER,
@@ -390,7 +406,16 @@ impl ClientBuilder {
                     "impossible: CLIENT_AUTH_HEADER isn't a disallowed header value for websockets",
                 );
         }
-        let (conn, response) = builder.connect_on(stream).await.anyerr()?;
+        let (conn, response) = match builder.connect_on(stream).await {
+            Err(tokio_websockets::Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(
+                status,
+            ))) if hyper::StatusCode::UPGRADE_REQUIRED == status => {
+                return Err(e!(ConnectError::NoCommonProtocolVersion {
+                    min_version: self.min_protocol_version
+                }));
+            }
+            result => result.anyerr()?,
+        };
 
         n0_error::ensure!(
             response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS,
@@ -741,7 +766,14 @@ mod tests {
                     .await;
             match expected {
                 Some(version) => assert_eq!(result?.conn.protocol_version, version, "{case}"),
-                None => assert!(result.is_err(), "{case}"),
+                None => assert!(
+                    matches!(
+                        result,
+                        Err(ConnectError::NoCommonProtocolVersion { min_version, .. })
+                            if min_version == client_min
+                    ),
+                    "{case}"
+                ),
             }
             server.shutdown().await?;
         }

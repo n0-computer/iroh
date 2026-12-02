@@ -1010,6 +1010,16 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
                     .status(StatusCode::BAD_REQUEST)
                     .header(SEC_WEBSOCKET_VERSION, SUPPORTED_WEBSOCKET_VERSION)
                     .body(body_full(e.to_string())),
+                // Likewise for relay versions. The distinct status lets clients tell this apart
+                // from other bad requests, since websocket clients usually only see the status.
+                Err(
+                    ref e @ RelayUpgradeReqError::UnsupportedRelayVersion { ref we_support, .. },
+                ) => self
+                    .build_response()
+                    .status(StatusCode::UPGRADE_REQUIRED)
+                    .header(UPGRADE, WEBSOCKET_UPGRADE_PROTOCOL)
+                    .header(SEC_WEBSOCKET_PROTOCOL, we_support.as_str())
+                    .body(body_full(e.to_string())),
                 Err(e) => self
                     .build_response()
                     .status(StatusCode::BAD_REQUEST)
@@ -1727,6 +1737,39 @@ mod tests {
                 .expect("Sec-WebSocket-Protocol response header is present");
             assert_eq!(negotiated, "iroh-relay-v2", "offered={offered}");
         }
+
+        server.shutdown();
+        Ok(())
+    }
+
+    /// Offering none of the supported versions gets HTTP 426 listing the versions we do
+    /// support, which clients can tell apart from other bad requests.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_subprotocol_negotiation_rejects_unsupported() -> Result {
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap())).spawn()?;
+        let addr = server.addr();
+
+        let io = hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(addr).await?);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.anyerr()?;
+        tokio::spawn(conn);
+        let request = Request::get(format!("/{RELAY_RELATIVE_PATH}"))
+            .header(http::header::HOST, addr.to_string())
+            .header(UPGRADE, WEBSOCKET_UPGRADE_PROTOCOL)
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_VERSION, SUPPORTED_WEBSOCKET_VERSION)
+            .header(SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(SEC_WEBSOCKET_PROTOCOL, "iroh-relay-v3")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .anyerr()?;
+        let response = sender.send_request(request).await.anyerr()?;
+
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(response.headers()[UPGRADE], WEBSOCKET_UPGRADE_PROTOCOL);
+        assert_eq!(
+            response.headers()[SEC_WEBSOCKET_PROTOCOL],
+            "iroh-relay-v2, iroh-relay-v1"
+        );
 
         server.shutdown();
         Ok(())

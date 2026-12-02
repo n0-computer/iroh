@@ -1070,13 +1070,24 @@ impl Eq for RelayConnectionState {}
 #[derive(Debug)]
 pub(crate) struct RelayConnectionFailure {
     error: AnyError,
-    auth_denied_reason: Option<String>,
+    kind: FailureKind,
+}
+
+/// Classifies the failures that retrying usually won't fix.
+#[derive(Debug)]
+enum FailureKind {
+    /// The relay server denied our authentication.
+    AuthDenied { reason: String },
+    /// The relay server supports none of the protocol versions we offered.
+    NoCommonProtocolVersion,
+    /// Anything else, such as network errors.
+    Other,
 }
 
 impl RelayConnectionFailure {
     fn new(error: RelayConnectionError) -> Self {
         Self {
-            auth_denied_reason: auth_denied_reason(&error).map(ToOwned::to_owned),
+            kind: FailureKind::of(&error),
             error: AnyError::from(error),
         }
     }
@@ -1088,26 +1099,37 @@ impl RelayConnectionFailure {
 
     /// Returns the reason if the relay server denied our authentication.
     pub(crate) fn auth_denied_reason(&self) -> Option<&str> {
-        self.auth_denied_reason.as_deref()
+        match &self.kind {
+            FailureKind::AuthDenied { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the relay server supports none of the protocol versions we offered.
+    pub(crate) fn is_protocol_incompatible(&self) -> bool {
+        matches!(self.kind, FailureKind::NoCommonProtocolVersion)
     }
 }
 
-/// Returns the reason if `error` was caused by the relay server denying our authentication.
-fn auth_denied_reason(error: &RelayConnectionError) -> Option<&str> {
-    match error {
-        RelayConnectionError::Dial {
-            source:
-                DialError::Connect {
-                    source:
-                        ConnectError::Handshake {
-                            source: handshake::Error::ServerDeniedAuth { reason, .. },
-                            ..
-                        },
-                    ..
-                },
+impl FailureKind {
+    fn of(error: &RelayConnectionError) -> Self {
+        let RelayConnectionError::Dial {
+            source: DialError::Connect { source, .. },
             ..
-        } => Some(reason),
-        _ => None,
+        } = error
+        else {
+            return Self::Other;
+        };
+        match source {
+            ConnectError::Handshake {
+                source: handshake::Error::ServerDeniedAuth { reason, .. },
+                ..
+            } => Self::AuthDenied {
+                reason: reason.clone(),
+            },
+            ConnectError::NoCommonProtocolVersion { .. } => Self::NoCommonProtocolVersion,
+            _ => Self::Other,
+        }
     }
 }
 
