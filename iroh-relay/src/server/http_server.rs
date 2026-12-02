@@ -727,7 +727,7 @@ impl RelayServiceBuilder {
             access: self.access,
             metrics: self.metrics,
             min_protocol_version: self.min_protocol_version,
-            relay_urls: self.relay_urls,
+            relay_urls: watch::Sender::new(self.relay_urls),
         })))
     }
 }
@@ -744,7 +744,7 @@ struct Inner {
     metrics: Arc<Metrics>,
     min_protocol_version: ProtocolVersion,
     /// Relay URLs clients use to reach this relay. Required to offer [`ProtocolVersion::V3`].
-    relay_urls: Option<RelayUrls>,
+    relay_urls: watch::Sender<Option<RelayUrls>>,
 }
 
 #[stack_error(derive, add_meta)]
@@ -1072,7 +1072,7 @@ impl Inner {
     /// Excludes versions that bind the relay URL when no `relay_urls` are configured.
     fn offered(&self) -> impl Iterator<Item = ProtocolVersion> + '_ {
         ProtocolVersion::at_least(self.min_protocol_version)
-            .filter(|version| !version.binds_relay_url() || self.relay_urls.is_some())
+            .filter(|version| !version.binds_relay_url() || self.relay_urls.borrow().is_some())
     }
 
     /// Selects the newest version offered by this service from the client's split, trimmed
@@ -1164,10 +1164,11 @@ impl Inner {
         // `offered` only includes URL-bound versions when relay URLs are configured.
         let relay_urls = self
             .relay_urls
-            .as_ref()
+            .borrow()
+            .clone()
             .filter(|_| protocol_version.binds_relay_url());
         let authentication =
-            handshake::serverside_inner(&mut io, client_auth_header, relay_urls).await?;
+            handshake::serverside_inner(&mut io, client_auth_header, relay_urls.as_ref()).await?;
 
         trace!(?authentication.mechanism, "accept: verified authentication");
 
@@ -1261,6 +1262,13 @@ impl RelayService {
     /// Passing `None` will remove rate limiting from all connections.
     pub fn set_client_rate_limit(&self, rate_limit: Option<ClientRateLimit>) {
         self.0.rate_limit.send_replace(rate_limit);
+    }
+
+    /// Replaces the relay URLs that [`ProtocolVersion::V3`] handshakes are verified against.
+    ///
+    /// A service built without relay URLs offers [`ProtocolVersion::V3`] from then on.
+    pub fn set_relay_urls(&self, urls: RelayUrls) {
+        self.0.relay_urls.send_replace(Some(urls));
     }
 
     /// Shuts down the relay service, disconnecting all clients.
@@ -1772,6 +1780,69 @@ mod tests {
         );
 
         server.shutdown();
+        Ok(())
+    }
+
+    async fn negotiated_version(addr: SocketAddr) -> Result<HeaderValue> {
+        let (_stream, response) = tokio_websockets::ClientBuilder::new()
+            .uri(&format!("ws://{addr}/{RELAY_RELATIVE_PATH}"))
+            .anyerr()?
+            .add_header(
+                SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("iroh-relay-v3, iroh-relay-v2"),
+            )
+            .anyerr()?
+            .connect()
+            .await
+            .anyerr()?;
+        response
+            .headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .cloned()
+            .ok_or_else(|| n0_error::anyerr!("no {SEC_WEBSOCKET_PROTOCOL} in the response"))
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_set_relay_urls_binds_v3_to_the_new_urls() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let service = RelayService::builder().build().anyerr()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let _accept = n0_future::task::AbortOnDropHandle::new(tokio::spawn({
+            let service = service.clone();
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let service = service.clone();
+                    tokio::spawn(service.handle_connection(stream, None, Duration::from_secs(30)));
+                }
+            }
+        }));
+        let url: Url = format!("http://{addr}").parse().anyerr()?;
+        let client = ClientBuilder::new(
+            url.clone(),
+            SecretKey::from_bytes(&rng.random()),
+            DnsResolver::new(),
+        )
+        .tls_client_config(
+            CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+        )
+        .min_protocol_version(ProtocolVersion::V3);
+
+        assert_eq!(negotiated_version(addr).await?, "iroh-relay-v2");
+
+        service.set_relay_urls(RelayUrls::new(["http://relay.invalid".parse()?])?);
+        assert_eq!(negotiated_version(addr).await?, "iroh-relay-v3");
+        let err = client
+            .connect()
+            .await
+            .expect_err("signed URL is not a relay URL");
+        assert!(matches!(err, ConnectError::Handshake { .. }), "{err:#}");
+
+        service.set_relay_urls(RelayUrls::new([url.into()])?);
+        client.connect().await?;
         Ok(())
     }
 
