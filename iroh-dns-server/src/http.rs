@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     handler::Handler,
     http::Method,
     middleware::{self, Next},
@@ -25,6 +25,7 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::{net::TcpSocket, task::JoinSet};
 use tower_http::{
     cors::{self, CorsLayer},
+    timeout::RequestBodyDeadlineLayer,
     trace::TraceLayer,
 };
 use tracing::{Level, info, span, warn};
@@ -78,6 +79,9 @@ fn bind_listener(addr: SocketAddr, backlog: u32) -> std::io::Result<std::net::Tc
 ///
 /// This also closes keep-alive connections that stay idle after a request.
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a client may take to send a request body.
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Enable hyper's HTTP/1 header read timeout.
 ///
@@ -310,14 +314,20 @@ pub(crate) fn create_app(state: AppState, rate_limit_config: &RateLimitConfig) -
     //
     // only the pkarr::put route gets a rate limit
     let router = Router::new()
-        .route("/dns-query", get(doh::get).post(doh::post))
+        .route(
+            "/dns-query",
+            get(doh::get)
+                .post(doh::post)
+                .layer(DefaultBodyLimit::max(doh::MAX_BODY_SIZE)),
+        )
         .route(
             "/pkarr/{key}",
             if let Some(rate_limit) = rate_limit {
                 get(pkarr::get).put(pkarr::put.layer(rate_limit))
             } else {
                 get(pkarr::get).put(pkarr::put)
-            },
+            }
+            .layer(DefaultBodyLimit::max(pkarr::MAX_BODY_SIZE)),
         )
         // Deprecated: use /healthz instead
         .route("/healthcheck", get(|| async { "OK" }))
@@ -327,6 +337,7 @@ pub(crate) fn create_app(state: AppState, rate_limit_config: &RateLimitConfig) -
 
     // configure app
     router
+        .layer(RequestBodyDeadlineLayer::new(REQUEST_BODY_TIMEOUT))
         .layer(cors)
         .layer(trace)
         .route_layer(middleware::from_fn_with_state(state, metrics_middleware))
@@ -365,16 +376,28 @@ async fn metrics_middleware(
 #[cfg(test)]
 mod tests {
     use std::{
-        net::{IpAddr, Ipv4Addr},
+        convert::Infallible,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Duration,
     };
 
+    use axum::{
+        body::Body,
+        extract::{ConnectInfo, Request},
+    };
+    use bytes::Bytes;
+    use http::StatusCode;
     use iroh::{
         RelayUrl, SecretKey,
         address_lookup::{EndpointInfo, PkarrRelayClient},
         dns::{DNS_TIMEOUT, DnsResolver, NameserverConfig},
         tls::{CaTlsConfig, default_provider},
     };
+    use iroh_dns::pkarr::SignedPacket;
     use n0_error::StdResultExt;
     use n0_tracing_test::traced_test;
     use rand::{RngExt, SeedableRng};
@@ -382,8 +405,35 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
+    use tower::ServiceExt;
 
-    use crate::{http::HttpsConfig, server::Server};
+    use super::RateLimitConfig;
+    use crate::{
+        config::Config,
+        dns::DnsHandler,
+        http::HttpsConfig,
+        metrics::Metrics,
+        server::Server,
+        state::AppState,
+        store::{Options, ZoneStore},
+    };
+
+    struct ReadBuffer {
+        data: [u8; 8192],
+        live: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for ReadBuffer {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for ReadBuffer {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     /// Linux completes at most `backlog + 1` handshakes that are not yet accepted,
     /// then drops further SYNs, so a sequential connect beyond that times out.
@@ -448,6 +498,65 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(duration).await;
         tokio::time::resume();
+    }
+
+    async fn send_unfinished_request(
+        addr: SocketAddr,
+        request_line: &str,
+        content_length: usize,
+        sent: usize,
+    ) -> n0_error::Result<TcpStream> {
+        let mut stream = TcpStream::connect(addr).await.anyerr()?;
+        let head = format!(
+            "{request_line} HTTP/1.1\r\nhost: localhost\r\ncontent-length: {content_length}\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.anyerr()?;
+        stream.write_all(&vec![0; sent]).await.anyerr()?;
+        Ok(stream)
+    }
+
+    async fn assert_request_ends(stream: &mut TcpStream) -> n0_error::Result {
+        let mut status = [0; 12];
+        let read = tokio::time::timeout(CLOSE_DEADLINE, stream.read(&mut status))
+            .await
+            .std_context("server still holds the unfinished request")?;
+        match read {
+            Ok(len) => {
+                let status = String::from_utf8_lossy(&status[..len]);
+                assert!(
+                    len == 0 || status.starts_with("HTTP/1.1 4"),
+                    "unexpected response {status:?}"
+                );
+            }
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn server_rejects_unfinished_request_body() -> n0_error::Result {
+        let dir = tempfile::tempdir()?;
+        let server = Server::spawn_for_tests(dir.path()).await?;
+        let addr = server.http_addr().expect("http is bound");
+        let pkarr_put = format!("PUT /pkarr/{}", SecretKey::generate().public().to_z32());
+
+        for (request_line, max_body) in [
+            (pkarr_put.as_str(), SignedPacket::MAX_BYTES),
+            ("POST /dns-query", usize::from(u16::MAX)),
+        ] {
+            let mut oversized =
+                send_unfinished_request(addr, request_line, 1 << 21, max_body + 1).await?;
+            assert_request_ends(&mut oversized).await?;
+
+            let mut stalled = send_unfinished_request(addr, request_line, 1000, 999).await?;
+            assert_open(&mut stalled).await;
+            advance(super::REQUEST_BODY_TIMEOUT).await;
+            assert_request_ends(&mut stalled).await?;
+        }
+
+        server.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -586,6 +695,44 @@ mod tests {
         assert_eq!(records[0].to_string(), format!("relay={RELAY_URL}"));
 
         server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pkarr_put_body_releases_read_buffers() -> n0_error::Result {
+        let metrics = Arc::new(Metrics::default());
+        let store = ZoneStore::in_memory(Options::default(), metrics.clone())?;
+        let dns_handler = DnsHandler::new(store.clone(), &Config::default().dns, metrics.clone())?;
+        let state = AppState {
+            store,
+            dns_handler,
+            metrics,
+        };
+        let app = super::create_app(state, &RateLimitConfig::Disabled);
+        let live = Arc::new(AtomicUsize::new(0));
+        let chunks = (0..1000).map(move |_| {
+            let held = live.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                held, 0,
+                "read buffers of earlier body chunks are still held"
+            );
+            let buffer = ReadBuffer {
+                data: [0; 8192],
+                live: live.clone(),
+            };
+            Ok::<_, Infallible>(Bytes::from_owner(buffer).slice(..1))
+        });
+        let key = SecretKey::generate().public().to_z32();
+        let mut request = Request::put(format!("/pkarr/{key}"))
+            .body(Body::from_stream(tokio_stream::iter(chunks)))
+            .anyerr()?;
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 1234))));
+
+        let response = app.oneshot(request).await.anyerr()?;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         Ok(())
     }
 

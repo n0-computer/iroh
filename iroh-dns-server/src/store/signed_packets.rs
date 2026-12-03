@@ -150,6 +150,7 @@ impl Actor {
         match msg {
             Message::Get { key, res } => match get_packet(&tables.signed_packets, &key) {
                 Ok(packet) => {
+                    let packet = packet.map(|(packet, _)| packet);
                     trace!("get {key}: {}", packet.is_some());
                     res.send(packet).ok();
                 }
@@ -162,7 +163,7 @@ impl Actor {
                 let key = PublicKeyBytes::from_signed_packet(&packet);
                 trace!("upsert {}", key);
                 let replaced = match get_packet(&tables.signed_packets, &key)? {
-                    Some(existing) => {
+                    Some((existing, existing_update_time)) => {
                         if existing.more_recent_than(&packet) {
                             res.send(false).ok();
                             return Ok(());
@@ -170,21 +171,25 @@ impl Actor {
                             // remove the old packet from the update time index
                             tables
                                 .update_time
-                                .remove(&existing.timestamp().to_be_bytes(), key.as_bytes())
+                                .remove(&existing_update_time.to_be_bytes(), key.as_bytes())
                                 .anyerr()?;
                             true
                         }
                     }
                     _ => false,
                 };
-                let value = serialize(&packet);
+                let last_seen = Timestamp::now();
+                let value = serialize(&packet, last_seen);
                 tables
                     .signed_packets
                     .insert(key.as_bytes(), &value[..])
                     .anyerr()?;
                 tables
                     .update_time
-                    .insert(&packet.timestamp().to_be_bytes(), key.as_bytes())
+                    .insert(
+                        &update_time(&packet, last_seen).to_be_bytes(),
+                        key.as_bytes(),
+                    )
                     .anyerr()?;
                 if replaced {
                     self.metrics.store_packets_updated.inc();
@@ -198,10 +203,10 @@ impl Actor {
                 trace!("remove {}", key);
                 let updated = match tables.signed_packets.remove(key.as_bytes()).anyerr()? {
                     Some(row) => {
-                        let packet = deserialize(row.value())?;
+                        let (_packet, packet_update_time) = deserialize(row.value())?;
                         tables
                             .update_time
-                            .remove(&packet.timestamp().to_be_bytes(), key.as_bytes())
+                            .remove(&packet_update_time.to_be_bytes(), key.as_bytes())
                             .anyerr()?;
                         self.metrics.store_packets_removed.inc();
                         true
@@ -217,12 +222,12 @@ impl Actor {
             Message::CheckExpired { key, time } => {
                 trace!("check expired {} at {}", key, fmt_time(time));
                 match get_packet(&tables.signed_packets, &key)? {
-                    Some(packet) => {
+                    Some((_packet, packet_update_time)) => {
                         let expiry_us = self.options.eviction.as_micros() as u64;
                         let expired = Timestamp::from_micros(
                             Timestamp::now().as_micros().saturating_sub(expiry_us),
                         );
-                        if packet.timestamp() < expired {
+                        if packet_update_time < expired {
                             tables
                                 .update_time
                                 .remove(&time.to_be_bytes(), key.as_bytes())
@@ -383,33 +388,42 @@ impl SignedPacketStore {
 }
 
 /// Serialize a signed packet for storage: `<8 bytes last_seen><packet bytes>`.
-fn serialize(packet: &SignedPacket) -> Vec<u8> {
+fn serialize(packet: &SignedPacket, last_seen: Timestamp) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + packet.as_bytes().len());
-    out.extend_from_slice(&Timestamp::now().to_be_bytes());
+    out.extend_from_slice(&last_seen.to_be_bytes());
     out.extend_from_slice(packet.as_bytes());
     out
 }
 
-/// Deserialize a signed packet from storage format.
+/// Returns the time a stored packet is filed under in the update time index.
+fn update_time(packet: &SignedPacket, last_seen: Timestamp) -> Timestamp {
+    // The publisher chooses the timestamp, so a future one must not delay eviction.
+    packet.timestamp().min(last_seen)
+}
+
+/// Deserialize a signed packet and its update time from storage format.
 ///
 /// Handles backwards compatibility with older storage formats that didn't include
 /// the `last_seen` prefix.
-fn deserialize(data: &[u8]) -> Result<SignedPacket> {
+fn deserialize(data: &[u8]) -> Result<(SignedPacket, Timestamp)> {
     // Try parsing as <8 bytes last_seen><packet> (pkarr v3 format)
-    if data.len() >= 8
-        && let Ok(packet) = SignedPacket::from_bytes_unchecked(&data[8..])
+    if let Some((last_seen, bytes)) = data.split_first_chunk::<8>()
+        && let Ok(packet) = SignedPacket::from_bytes_unchecked(bytes)
     {
-        return Ok(packet);
+        let packet_update_time = update_time(&packet, Timestamp::from_be_bytes(*last_seen));
+        return Ok((packet, packet_update_time));
     }
     // Fall back to raw packet bytes (pre-v0.35 format without last_seen prefix)
-    SignedPacket::from_bytes_unchecked(data)
-        .map_err(|err| anyerr!("Failed to decode stored packet: {err:#}"))
+    let packet = SignedPacket::from_bytes_unchecked(data)
+        .map_err(|err| anyerr!("Failed to decode stored packet: {err:#}"))?;
+    let packet_update_time = packet.timestamp();
+    Ok((packet, packet_update_time))
 }
 
 fn get_packet(
     table: &impl ReadableTable<&'static SignedPacketsKey, &'static [u8]>,
     key: &PublicKeyBytes,
-) -> Result<Option<SignedPacket>> {
+) -> Result<Option<(SignedPacket, Timestamp)>> {
     let Some(row) = table
         .get(key.as_ref())
         .std_context("database fetch failed")?
@@ -578,8 +592,8 @@ mod tests {
     #[test]
     fn serialize_deserialize_roundtrip() {
         let packet = test_signed_packet();
-        let serialized = serialize(&packet);
-        let deserialized = deserialize(&serialized).expect("roundtrip should succeed");
+        let serialized = serialize(&packet, Timestamp::now());
+        let (deserialized, _) = deserialize(&serialized).expect("roundtrip should succeed");
         assert_eq!(packet.as_bytes(), deserialized.as_bytes());
     }
 
@@ -588,7 +602,7 @@ mod tests {
         // Pre-v0.35 format: raw SignedPacket bytes without the 8-byte last_seen prefix
         let packet = test_signed_packet();
         let old_format = packet.as_bytes().to_vec();
-        let deserialized = deserialize(&old_format).expect("old format should be readable");
+        let (deserialized, _) = deserialize(&old_format).expect("old format should be readable");
         assert_eq!(packet.as_bytes(), deserialized.as_bytes());
     }
 

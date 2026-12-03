@@ -827,4 +827,25 @@ mod tests {
             "relay read or peer write completed before the timeout"
         );
     }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn text_frames_log_one_warning_at_most() -> Result {
+        let (local, mut remote) = tokio::io::duplex(1024);
+        let mut local = ServerRelayedStream::test(local);
+
+        let mut frames = [0x81, 0x80, 0, 0, 0, 0].repeat(10);
+        frames.extend_from_slice(&[0x82, 0x81, 0, 0, 0, 0, 0x09]);
+        remote.write_all(&frames).await?;
+        assert!(matches!(local.next().await, Some(Err(_))));
+
+        logs_assert(|lines| {
+            let warnings = lines.iter().filter(|line| line.contains("WARN")).count();
+            match warnings {
+                0 | 1 => Ok(()),
+                n => Err(format!("{n} warnings for 10 text frames")),
+            }
+        });
+        Ok(())
+    }
 }

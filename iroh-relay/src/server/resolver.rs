@@ -18,6 +18,9 @@ use tokio_util::sync::CancellationToken;
 /// The default certificate reload interval.
 pub const DEFAULT_CERT_RELOAD_INTERVAL: Duration = Duration::from_secs(60 * 60 * 24);
 
+/// How long to wait before retrying a failed certificate reload.
+const CERT_RELOAD_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Builds a [`ResolvesServerCert`] that reloads its certificate and key from disk on an interval.
 ///
 /// Loads the PEM-encoded certificate chain from `cert_path` and the PEM-encoded private key
@@ -27,8 +30,8 @@ pub const DEFAULT_CERT_RELOAD_INTERVAL: Duration = Duration::from_secs(60 * 60 *
 /// restarting the server. See [`DEFAULT_CERT_RELOAD_INTERVAL`] for a sensible default.
 ///
 /// The reload task is tied to the returned `Arc` and is aborted when the last reference is
-/// dropped. Reload failures on the interval are silently ignored; the previously loaded
-/// certificate remains in use.
+/// dropped. A failed reload is logged and retried after at most a minute, and the previously
+/// loaded certificate remains in use.
 ///
 /// # Errors
 ///
@@ -65,6 +68,7 @@ struct ReloadingResolver<Loader: Send + 'static> {
 impl<Loader> ReloadingResolver<Loader>
 where
     Loader: Send + reloadable_state::core::Loader<Value = CertifiedKey> + 'static,
+    Loader::Error: std::fmt::Display,
 {
     /// Perform the initial load and construct the [`ReloadingResolver`].
     async fn init(loader: Loader, interval: Duration) -> Result<Self, Loader::Error> {
@@ -81,8 +85,14 @@ where
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let _ = _reloadable.reload().await;
-                        tracing::info!("Reloaded the certificate");
+                        match _reloadable.reload().await {
+                            Ok(_) => tracing::info!("Reloaded the certificate"),
+                            Err(err) => {
+                                tracing::error!("Failed to reload the certificate: {err:#}");
+                                let retry = CERT_RELOAD_RETRY_INTERVAL.min(interval.period());
+                                interval.reset_after(retry);
+                            }
+                        }
                     },
                     _ = _cancel_token.cancelled() => {
                         tracing::trace!("shutting down");
@@ -116,5 +126,60 @@ impl<Loader: Send> std::ops::Deref for ReloadingResolver<Loader> {
 
     fn deref(&self) -> &Self::Target {
         &self.reloadable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestLoader {
+        loads: usize,
+        old_key: CertifiedKey,
+        renewed_key: CertifiedKey,
+    }
+
+    impl reloadable_state::core::Loader for TestLoader {
+        type Value = CertifiedKey;
+        type Error = std::io::Error;
+
+        async fn load(&mut self) -> std::io::Result<CertifiedKey> {
+            self.loads += 1;
+            match self.loads {
+                1 | 2 => Ok(self.old_key.clone()),
+                3 => Err(std::io::Error::other("too many open files")),
+                _ => Ok(self.renewed_key.clone()),
+            }
+        }
+    }
+
+    fn setup_certified_key() -> CertifiedKey {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let key = crate::tls::default_provider()
+            .key_provider
+            .load_private_key(key.into())
+            .unwrap();
+        CertifiedKey::new(vec![cert.cert.der().clone()], key)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_reload_is_retried_before_next_interval() {
+        let renewed_key = setup_certified_key();
+        let loader = TestLoader {
+            loads: 0,
+            old_key: setup_certified_key(),
+            renewed_key: renewed_key.clone(),
+        };
+        let resolver = ReloadingResolver::init(loader, DEFAULT_CERT_RELOAD_INTERVAL)
+            .await
+            .unwrap();
+
+        time::sleep(DEFAULT_CERT_RELOAD_INTERVAL + Duration::from_secs(60 * 60)).await;
+
+        assert_eq!(resolver.get().cert, renewed_key.cert);
     }
 }

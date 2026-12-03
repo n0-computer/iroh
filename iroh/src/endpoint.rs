@@ -140,6 +140,7 @@ pub struct Builder {
     addr_filter: Option<AddrFilter>,
     proxy_url: Option<Url>,
     ca_tls_config: Option<CaTlsConfig>,
+    min_relay_protocol_version: crate::RelayProtocolVersion,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
     transports: Vec<TransportConfig>,
@@ -208,6 +209,7 @@ impl Builder {
             addr_filter: None,
             proxy_url: None,
             ca_tls_config: None,
+            min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
@@ -273,6 +275,7 @@ impl Builder {
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
             proxy_url: self.proxy_url,
+            min_relay_protocol_version: self.min_relay_protocol_version,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             server_config,
@@ -582,6 +585,33 @@ impl Builder {
                     .retain(|t| !matches!(t, TransportConfig::Relay { .. }));
             }
         }
+        self
+    }
+
+    /// Sets the minimum relay protocol version allowed during negotiation.
+    ///
+    /// Defaults to [`RelayProtocolVersion::OLDEST`](crate::RelayProtocolVersion::OLDEST).
+    /// Older protocol versions may have weaker security or fewer features: before
+    /// [`RelayProtocolVersion::V3`](crate::RelayProtocolVersion::V3), for example, a
+    /// malicious relay this endpoint connects to can replay its handshake signature to
+    /// another relay and disconnect it there.
+    ///
+    /// Raising the minimum prevents connecting to relays that do not support it (v3 requires
+    /// iroh-relay 1.6.0 or later with relay URLs configured), including the home relays of
+    /// remote endpoints this endpoint dials. [`RelayStatus::is_protocol_incompatible`]
+    /// reports home relays that support none of the versions this endpoint offers.
+    ///
+    /// ```no_run
+    /// # #[cfg(with_crypto_provider)]
+    /// # {
+    /// use iroh::{Endpoint, RelayProtocolVersion, endpoint::presets};
+    ///
+    /// let builder =
+    ///     Endpoint::builder(presets::N0).min_relay_protocol_version(RelayProtocolVersion::V3);
+    /// # }
+    /// ```
+    pub fn min_relay_protocol_version(mut self, version: crate::RelayProtocolVersion) -> Self {
+        self.min_relay_protocol_version = version;
         self
     }
 
@@ -1395,9 +1425,11 @@ impl Endpoint {
     /// See [`RelayStatus`] for the information available on each entry.
     ///
     /// This may be used to observe connection failures to the home relay:
-    /// [`RelayStatus::last_error`] reports the most recent error, and
-    /// [`RelayStatus::auth_denied_reason`] singles out the case of the relay
-    /// server denying the endpoint's authentication.
+    /// [`RelayStatus::last_error`] reports the most recent error, while
+    /// [`RelayStatus::auth_denied_reason`] and
+    /// [`RelayStatus::is_protocol_incompatible`] single out the relay server
+    /// denying the endpoint's authentication and the relay supporting none of
+    /// the relay protocol versions the endpoint offers.
     ///
     /// The returned watcher only becomes disconnected once the last clone of
     /// the [`Endpoint`] is dropped. Closing the endpoint does not disconnect
@@ -1946,9 +1978,9 @@ impl RelayStatus {
     ///
     /// The error is meant to be logged or displayed, not matched on: it is an
     /// [`AnyError`] wrapping a chain of private error types, none of which are
-    /// covered by semver guarantees. Use [`Self::auth_denied_reason`] to
-    /// distinguish the one failure that usually calls for a different reaction
-    /// than retrying.
+    /// covered by semver guarantees. Use [`Self::auth_denied_reason`] and
+    /// [`Self::is_protocol_incompatible`] to distinguish the failures that
+    /// usually call for a different reaction than retrying.
     pub fn last_error(&self) -> Option<&AnyError> {
         self.state.last_failure().map(RelayConnectionFailure::error)
     }
@@ -1991,6 +2023,26 @@ impl RelayStatus {
         self.state
             .last_failure()
             .and_then(RelayConnectionFailure::auth_denied_reason)
+    }
+
+    /// Returns `true` if the relay server supports none of the relay protocol versions this
+    /// endpoint offers.
+    ///
+    /// The endpoint offers the versions at or above [`Builder::min_relay_protocol_version`].
+    /// The relay may not support that minimum yet, or it may no longer accept the versions
+    /// this endpoint supports. Like [`Self::auth_denied_reason`], this will not usually
+    /// resolve itself: the endpoint keeps retrying with a backoff, but only changing the
+    /// relay or this endpoint lets it connect.
+    ///
+    /// Relay servers report this since iroh-relay 1.6.0. Older relays reject such a
+    /// connection with an unspecific error, which only [`Self::last_error`] reports.
+    ///
+    /// `wasm_browser` builds never return `true` because the browser WebSocket API hides
+    /// the HTTP status. The failure surfaces instead as `ConnectError::Websocket`.
+    pub fn is_protocol_incompatible(&self) -> bool {
+        self.state
+            .last_failure()
+            .is_some_and(RelayConnectionFailure::is_protocol_incompatible)
     }
 }
 
@@ -4271,6 +4323,47 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), good_ep.online())
             .await
             .std_context("waiting for endpoint to come online")?;
+
+        Ok(())
+    }
+
+    /// Verifies that [`RelayStatus::is_protocol_incompatible`] reports a home relay that
+    /// does not support the endpoint's minimum relay protocol version.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_protocol_incompatible() -> Result {
+        use iroh_relay::server::{RelayConfig as RelayServerConfig, Server, ServerConfig};
+
+        use crate::RelayProtocolVersion;
+
+        // Without relay URLs, the relay only offers protocol versions before v3.
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayServerConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let relay = Server::spawn(config).await?;
+        let relay_url: RelayUrl = format!("http://{}", relay.http_addr().expect("relay"))
+            .parse()
+            .anyerr()?;
+
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayConfig::new(relay_url, None).into()))
+            .min_relay_protocol_version(RelayProtocolVersion::V3)
+            .bind()
+            .await?;
+        let mut stream = ep.home_relay_status().stream();
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(status) = stream.next().await {
+                if let Some(relay) = status.iter().find(|s| s.is_protocol_incompatible()) {
+                    return format!("{:#}", relay.last_error().expect("connection failed"));
+                }
+            }
+            panic!("home relay stream ended");
+        })
+        .await
+        .std_context("waiting for the relay to be reported as incompatible")?;
+        assert!(
+            err.contains("supports none of the offered protocol versions: iroh-relay-v3"),
+            "{err}"
+        );
 
         Ok(())
     }

@@ -6,7 +6,7 @@ use iroh_relay::{
     RelayConfig, RelayMap, RelayQuicConfig,
     server::{
         AllowAll, CertConfig, DynAccessControl, QuicConfig, RelayConfig as RelayServerConfig,
-        Server, ServerConfig, SpawnError, TlsConfig,
+        RelayUrls, Server, ServerConfig, SpawnError, TlsConfig,
     },
 };
 use tokio::sync::oneshot;
@@ -54,15 +54,20 @@ pub async fn run_relay_server_with_access(
 ) -> Result<(RelayMap, RelayUrl, Server), SpawnError> {
     let (_certs, server_config) = iroh_relay::server::testing::self_signed_tls_certs_and_config();
 
-    let tls = TlsConfig::new(
-        (Ipv4Addr::LOCALHOST, 0),
-        CertConfig::Manual { server_config },
-    );
+    // Pre-bind the HTTPS listener to learn its OS-assigned port for `relay_urls` (required
+    // by protocol v3).
+    let https_listener =
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind HTTPS listener");
+    let tls = TlsConfig::from_https_listener(https_listener, CertConfig::Manual { server_config })
+        .expect("local address");
+    let relay_url = format!("https://{}", tls.https_bind_addr);
 
     let mut relay = RelayServerConfig::new((Ipv4Addr::LOCALHOST, 0));
     relay.tls = Some(tls);
     relay.key_cache_capacity = Some(1024);
     relay.access = access;
+    relay.relay_urls =
+        Some(RelayUrls::new([relay_url.parse().expect("valid URL")]).expect("supported URL"));
 
     let mut config = ServerConfig::default();
     config.relay = Some(relay);

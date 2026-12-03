@@ -45,7 +45,11 @@ use crate::{
         CLIENT_AUTH_HEADER, ProtocolVersion, RELAY_RELATIVE_PATH, SUPPORTED_WEBSOCKET_VERSION,
         WEBSOCKET_UPGRADE_PROTOCOL,
     },
-    protos::{handshake, relay::MAX_FRAME_SIZE, streams::WsBytesFramed},
+    protos::{
+        handshake::{self, RelayUrls},
+        relay::MAX_FRAME_SIZE,
+        streams::WsBytesFramed,
+    },
     server::{
         ClientRateLimit,
         client::Config,
@@ -333,8 +337,8 @@ pub enum ConnectionHandlerError {
 /// Other HTTP endpoints can be added using [`ServerBuilder::request_handler`].
 #[derive(derive_more::Debug)]
 pub(super) struct ServerBuilder {
-    /// The ip + port combination for this server.
-    addr: SocketAddr,
+    /// Target address or pre-bound listener for this server.
+    bind: Bind,
     /// Optional tls configuration/TlsAcceptor combination.
     ///
     /// When `None`, the server will serve HTTP, otherwise it will serve HTTPS.
@@ -359,6 +363,35 @@ pub(super) struct ServerBuilder {
     access: Arc<dyn DynAccessControl>,
     metrics: Option<Arc<Metrics>>,
     establish_timeout: Duration,
+    min_protocol_version: ProtocolVersion,
+    relay_urls: Option<RelayUrls>,
+}
+
+/// Socket address to bind or a pre-bound listener for [`ServerBuilder`].
+#[derive(Debug)]
+pub(super) enum Bind {
+    /// Bind a new TCP listener to this socket address.
+    Addr(SocketAddr),
+    /// Use an already-bound TCP listener as-is.
+    Listener(std::net::TcpListener),
+}
+
+impl Bind {
+    /// Converts `self` into a Tokio [`TcpListener`], binding with `backlog` for
+    /// [`Self::Addr`] (`backlog` is unused for [`Self::Listener`], which is already
+    /// listening).
+    fn listen(self, backlog: u32) -> Result<TcpListener, super::SpawnError> {
+        let (addr, res) = match self {
+            Self::Addr(addr) => (addr, bind_listener(addr, backlog)),
+            Self::Listener(listener) => {
+                let addr = listener
+                    .local_addr()
+                    .map_err(|err| e!(super::SpawnError::NoLocalAddr, err))?;
+                (addr, super::from_std_listener(listener))
+            }
+        };
+        res.map_err(|err| e!(super::SpawnError::BindTcpListener { addr }, err))
+    }
 }
 
 /// Bind a TCP listener on `addr` with a listen queue of `backlog`.
@@ -375,9 +408,9 @@ fn bind_listener(addr: SocketAddr, backlog: u32) -> std::io::Result<TcpListener>
 
 impl ServerBuilder {
     /// Creates a new [ServerBuilder].
-    pub(super) fn new(addr: SocketAddr) -> Self {
+    pub(super) fn new(bind: Bind) -> Self {
         Self {
-            addr,
+            bind,
             tls_config: None,
             handlers: Default::default(),
             headers: HeaderMap::new(),
@@ -387,7 +420,25 @@ impl ServerBuilder {
             access: Arc::new(AllowAll),
             metrics: None,
             establish_timeout: ESTABLISH_TIMEOUT,
+            min_protocol_version: ProtocolVersion::OLDEST,
+            relay_urls: None,
         }
+    }
+
+    /// Sets the minimum relay protocol version to negotiate.
+    ///
+    /// See [`RelayServiceBuilder::min_protocol_version`].
+    pub(super) fn min_protocol_version(mut self, version: ProtocolVersion) -> Self {
+        self.min_protocol_version = version;
+        self
+    }
+
+    /// Sets the relay URLs clients use to reach this relay.
+    ///
+    /// See [`RelayServiceBuilder::relay_urls`].
+    pub(super) fn relay_urls(mut self, urls: Option<RelayUrls>) -> Self {
+        self.relay_urls = urls;
+        self
     }
 
     /// Sets the metrics collector.
@@ -466,22 +517,26 @@ impl ServerBuilder {
     pub(super) fn spawn(self) -> Result<Server, SpawnError> {
         let cancel_token = CancellationToken::new();
 
-        let service = RelayService::new(
-            self.handlers,
-            self.headers,
-            self.client_rx_ratelimit,
-            KeyCache::new(self.key_cache_capacity),
-            self.access,
-            self.metrics.unwrap_or_default(),
-        );
+        let mut service = RelayService::builder()
+            .handlers(self.handlers)
+            .headers(self.headers)
+            .key_cache(KeyCache::new(self.key_cache_capacity))
+            .access(self.access)
+            .metrics(self.metrics.unwrap_or_default())
+            .min_protocol_version(self.min_protocol_version);
+        if let Some(rate_limit) = self.client_rx_ratelimit {
+            service = service.client_rx_ratelimit(rate_limit);
+        }
+        if let Some(urls) = self.relay_urls {
+            service = service.relay_urls(urls);
+        }
+        let service = service
+            .build()
+            .map_err(|err| e!(super::SpawnError::RelayConfig, err))?;
 
-        let addr = self.addr;
         let tls_config = self.tls_config;
 
-        // Bind a TCP listener on `addr` and handles content using HTTPS.
-
-        let listener = bind_listener(addr, self.listen_backlog)
-            .map_err(|err| e!(super::SpawnError::BindTcpListener { addr }, err))?;
+        let listener = self.bind.listen(self.listen_backlog)?;
 
         let addr = listener
             .local_addr()
@@ -572,6 +627,111 @@ pub(super) async fn handle_accept_error(err: std::io::Error) {
 #[derive(Clone, Debug)]
 pub struct RelayService(Arc<Inner>);
 
+/// Builder for [`RelayService`], created by [`RelayService::builder`].
+#[derive(Debug)]
+pub struct RelayServiceBuilder {
+    handlers: Handlers,
+    headers: HeaderMap,
+    rate_limit: Option<ClientRateLimit>,
+    key_cache: KeyCache,
+    access: Arc<dyn DynAccessControl>,
+    metrics: Arc<Metrics>,
+    min_protocol_version: ProtocolVersion,
+    relay_urls: Option<RelayUrls>,
+}
+
+/// Error returned by [`RelayServiceBuilder::build`] when the configured minimum protocol
+/// version requires relay URLs but none were set.
+#[stack_error(derive, add_meta)]
+#[error("Relay protocol {min_protocol_version} requires relay URLs, but none are configured")]
+pub struct MissingRelayUrls {
+    min_protocol_version: ProtocolVersion,
+}
+
+impl RelayServiceBuilder {
+    /// Sets the request handlers for routes other than the relay endpoint.
+    pub fn handlers(mut self, handlers: Handlers) -> Self {
+        self.handlers = handlers;
+        self
+    }
+
+    /// Sets headers added to every HTTP response.
+    pub fn headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Sets the per-client receive rate limit. Unlimited by default.
+    pub fn client_rx_ratelimit(mut self, rate_limit: ClientRateLimit) -> Self {
+        self.rate_limit = Some(rate_limit);
+        self
+    }
+
+    /// Sets the cache for client public keys.
+    pub fn key_cache(mut self, key_cache: KeyCache) -> Self {
+        self.key_cache = key_cache;
+        self
+    }
+
+    /// Sets access control for incoming clients. Allows all clients by default.
+    pub fn access(mut self, access: Arc<dyn DynAccessControl>) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// Sets the metrics collector.
+    pub fn metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Sets the minimum relay protocol version this service will negotiate.
+    ///
+    /// Defaults to [`ProtocolVersion::OLDEST`]. The service selects the newest version
+    /// supported by both sides. Requiring [`ProtocolVersion::V3`] prevents malicious relays
+    /// from replaying client signatures to this relay, but rejects clients older than
+    /// iroh-relay 1.6.0 and requires [`Self::relay_urls`].
+    pub fn min_protocol_version(mut self, version: ProtocolVersion) -> Self {
+        self.min_protocol_version = version;
+        self
+    }
+
+    /// Sets the relay URLs clients use to reach this relay (e.g. `https://relay.example.com/`).
+    ///
+    /// From [`ProtocolVersion::V3`] on, clients sign the URL they dialed and this relay only
+    /// accepts signatures matching one of these URLs. They must be configured explicitly
+    /// rather than taken from the incoming request, because a malicious relay controls the
+    /// request it sends. If unset, [`ProtocolVersion::V3`] is not offered.
+    pub fn relay_urls(mut self, urls: RelayUrls) -> Self {
+        self.relay_urls = Some(urls);
+        self
+    }
+
+    /// Builds the [`RelayService`].
+    ///
+    /// Returns [`MissingRelayUrls`] if [`Self::min_protocol_version`] requires relay URLs
+    /// and none were configured.
+    pub fn build(self) -> Result<RelayService, MissingRelayUrls> {
+        if self.min_protocol_version.binds_relay_url() && self.relay_urls.is_none() {
+            return Err(e!(MissingRelayUrls {
+                min_protocol_version: self.min_protocol_version
+            }));
+        }
+        Ok(RelayService(Arc::new(Inner {
+            handlers: self.handlers,
+            headers: self.headers,
+            clients: Clients::default(),
+            write_timeout: SERVER_WRITE_TIMEOUT,
+            rate_limit: watch::Sender::new(self.rate_limit),
+            key_cache: self.key_cache,
+            access: self.access,
+            metrics: self.metrics,
+            min_protocol_version: self.min_protocol_version,
+            relay_urls: watch::Sender::new(self.relay_urls),
+        })))
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     handlers: Handlers,
@@ -582,6 +742,9 @@ struct Inner {
     key_cache: KeyCache,
     access: Arc<dyn DynAccessControl>,
     metrics: Arc<Metrics>,
+    min_protocol_version: ProtocolVersion,
+    /// Relay URLs clients use to reach this relay. Required to offer [`ProtocolVersion::V3`].
+    relay_urls: watch::Sender<Option<RelayUrls>>,
 }
 
 #[stack_error(derive, add_meta)]
@@ -646,24 +809,40 @@ impl RelayServiceWithNotify {
             RelayUpgradeReqError::UnsupportedWebsocketVersion
         );
 
-        let subprotocols = expect_header(&req, SEC_WEBSOCKET_PROTOCOL)?
-            .to_str()
-            .ok()
-            .ok_or_else(|| {
+        let header_values = req
+            .headers()
+            .get_all(SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .map(|value| value.to_str())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
                 e!(RelayUpgradeReqError::InvalidHeader {
                     header: SEC_WEBSOCKET_PROTOCOL,
                     details: "header value is not ascii".to_string()
                 })
             })?;
-        let protocol_version = subprotocols
-            .split(",")
-            .map(|s| s.trim())
-            .filter_map(ProtocolVersion::match_from_str)
-            .max()
+        ensure!(
+            !header_values.is_empty(),
+            RelayUpgradeReqError::MissingHeader {
+                header: SEC_WEBSOCKET_PROTOCOL
+            }
+        );
+        let subprotocols = subprotocol_entries(header_values).collect::<Vec<_>>();
+        ensure!(
+            !subprotocols.is_empty(),
+            RelayUpgradeReqError::InvalidHeader {
+                header: SEC_WEBSOCKET_PROTOCOL,
+                details: "header value lists no subprotocols".to_string()
+            }
+        );
+        let protocol_version = self
+            .service
+            .0
+            .select_protocol_version(&subprotocols)
             .ok_or_else(|| {
                 e!(RelayUpgradeReqError::UnsupportedRelayVersion {
-                    we_support: ProtocolVersion::all_joined(),
-                    you_support: subprotocols.to_string()
+                    we_support: ProtocolVersion::join(self.service.0.offered()),
+                    you_support: subprotocols.join(", ")
                 })
             })?;
 
@@ -747,19 +926,15 @@ impl RelayServiceWithNotify {
 /// #     KeyCache,
 /// #     server::{
 /// #         AllowAll, Metrics,
-/// #         http_server::{Handlers, RelayService, RelayServiceWithNotify},
+/// #         RelayUrls,
+/// #         http_server::{RelayService, RelayServiceWithNotify},
 /// #         streams::MaybeTlsStream
 /// #     },
 /// # };
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let service = RelayService::new(
-///     Handlers::default(),
-///     HeaderMap::new(),
-///     None,
-///     KeyCache::new(1024),
-///     Arc::new(AllowAll),
-///     Arc::new(Metrics::default()),
-/// );
+/// let service = RelayService::builder()
+///     .relay_urls(RelayUrls::new(["https://relay.example.com".parse()?])?)
+///     .build()?;
 /// let service = RelayServiceWithNotify::with_timeout(
 ///     service,
 ///     Arc::new(Notify::new()),
@@ -835,6 +1010,16 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
                     .status(StatusCode::BAD_REQUEST)
                     .header(SEC_WEBSOCKET_VERSION, SUPPORTED_WEBSOCKET_VERSION)
                     .body(body_full(e.to_string())),
+                // Likewise for relay versions. The distinct status lets clients tell this apart
+                // from other bad requests, since websocket clients usually only see the status.
+                Err(
+                    ref e @ RelayUpgradeReqError::UnsupportedRelayVersion { ref we_support, .. },
+                ) => self
+                    .build_response()
+                    .status(StatusCode::UPGRADE_REQUIRED)
+                    .header(UPGRADE, WEBSOCKET_UPGRADE_PROTOCOL)
+                    .header(SEC_WEBSOCKET_PROTOCOL, we_support.as_str())
+                    .body(body_full(e.to_string())),
                 Err(e) => self
                     .build_response()
                     .status(StatusCode::BAD_REQUEST)
@@ -866,7 +1051,40 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
     }
 }
 
+/// Splits `Sec-WebSocket-Protocol` header values into trimmed, non-empty subprotocol
+/// tokens.
+///
+/// Per RFC 6455 §11.3.4, a client may send multiple `Sec-WebSocket-Protocol` headers or
+/// comma-separated values within a single header.
+fn subprotocol_entries<'a>(
+    header_values: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    header_values
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+}
+
 impl Inner {
+    /// Returns the protocol versions this service will negotiate, newest first.
+    ///
+    /// Excludes versions that bind the relay URL when no `relay_urls` are configured.
+    fn offered(&self) -> impl Iterator<Item = ProtocolVersion> + '_ {
+        ProtocolVersion::at_least(self.min_protocol_version)
+            .filter(|version| !version.binds_relay_url() || self.relay_urls.borrow().is_some())
+    }
+
+    /// Selects the newest version offered by this service from the client's split, trimmed
+    /// `subprotocols` list.
+    fn select_protocol_version(&self, subprotocols: &[&str]) -> Option<ProtocolVersion> {
+        subprotocols
+            .iter()
+            .filter_map(|subprotocol| ProtocolVersion::match_from_str(subprotocol))
+            .filter(|version| self.offered().any(|offered| offered == *version))
+            .max()
+    }
+
     fn default_response(&self) -> ResponseBuilder {
         let mut response = Response::builder();
         for (key, value) in self.headers.iter() {
@@ -943,7 +1161,14 @@ impl Inner {
         let mut io = WsBytesFramed::new(websocket);
 
         let client_auth_header = request_parts.headers.get(CLIENT_AUTH_HEADER).cloned();
-        let authentication = handshake::serverside(&mut io, client_auth_header).await?;
+        // `offered` only includes URL-bound versions when relay URLs are configured.
+        let relay_urls = self
+            .relay_urls
+            .borrow()
+            .clone()
+            .filter(|_| protocol_version.binds_relay_url());
+        let authentication =
+            handshake::serverside_inner(&mut io, client_auth_header, relay_urls.as_ref()).await?;
 
         trace!(?authentication.mechanism, "accept: verified authentication");
 
@@ -990,6 +1215,9 @@ impl RelayService {
     /// Creates a new RelayService.
     ///
     /// This allows embedding the relay service into an existing HTTP server.
+    ///
+    /// Use [`Self::builder`] to configure additional options such as relay protocol versions
+    /// and relay URLs.
     pub fn new(
         handlers: Handlers,
         headers: HeaderMap,
@@ -998,16 +1226,34 @@ impl RelayService {
         access: Arc<dyn DynAccessControl>,
         metrics: Arc<Metrics>,
     ) -> Self {
-        Self(Arc::new(Inner {
-            handlers,
-            headers,
-            clients: Clients::default(),
-            write_timeout: SERVER_WRITE_TIMEOUT,
-            rate_limit: watch::Sender::new(rate_limit),
-            key_cache,
-            access,
-            metrics,
-        }))
+        let builder = Self::builder()
+            .handlers(handlers)
+            .headers(headers)
+            .key_cache(key_cache)
+            .access(access)
+            .metrics(metrics);
+        match rate_limit {
+            Some(rate_limit) => builder.client_rx_ratelimit(rate_limit),
+            None => builder,
+        }
+        .build()
+        .expect("the default minimum protocol version needs no relay URLs")
+    }
+
+    /// Returns a builder for [`RelayService`] with default settings.
+    ///
+    /// This allows embedding the relay service into an existing HTTP server.
+    pub fn builder() -> RelayServiceBuilder {
+        RelayServiceBuilder {
+            handlers: Handlers::default(),
+            headers: HeaderMap::new(),
+            rate_limit: None,
+            key_cache: KeyCache::new(DEFAULT_KEY_CACHE_CAPACITY),
+            access: Arc::new(AllowAll),
+            metrics: Arc::new(Metrics::default()),
+            min_protocol_version: ProtocolVersion::OLDEST,
+            relay_urls: None,
+        }
     }
 
     /// Updates the per-client receive rate limit.
@@ -1016,6 +1262,13 @@ impl RelayService {
     /// Passing `None` will remove rate limiting from all connections.
     pub fn set_client_rate_limit(&self, rate_limit: Option<ClientRateLimit>) {
         self.0.rate_limit.send_replace(rate_limit);
+    }
+
+    /// Replaces the relay URLs that [`ProtocolVersion::V3`] handshakes are verified against.
+    ///
+    /// A service built without relay URLs offers [`ProtocolVersion::V3`] from then on.
+    pub fn set_relay_urls(&self, urls: RelayUrls) {
+        self.0.relay_urls.send_replace(Some(urls));
     }
 
     /// Shuts down the relay service, disconnecting all clients.
@@ -1045,23 +1298,13 @@ impl RelayService {
     /// # use std::{sync::Arc, time::Duration};
     /// # use tokio::net::TcpStream;
     /// # use http::HeaderMap;
-    /// # use iroh_relay::server::http_server::{Handlers, RelayService, TlsConfig};
-    /// # use iroh_relay::{KeyCache, server::{AllowAll, Metrics}};
+    /// # use iroh_relay::server::{RelayUrls, http_server::{RelayService, TlsConfig}};
     /// # use webpki_types::{CertificateDer, PrivateKeyDer};
     /// # async fn example(stream: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
     /// // Create a relay service
-    /// let handlers = Handlers::default();
-    /// let headers = HeaderMap::new();
-    /// let key_cache = KeyCache::new(1024);
-    /// let metrics = Arc::new(Metrics::default());
-    /// let relay_service = RelayService::new(
-    ///     handlers,
-    ///     headers,
-    ///     None, // No rate limiting
-    ///     key_cache,
-    ///     Arc::new(AllowAll),
-    ///     metrics,
-    /// );
+    /// let relay_service = RelayService::builder()
+    ///     .relay_urls(RelayUrls::new(["https://localhost".parse()?])?)
+    ///     .build()?;
     ///
     /// // Generate a self-signed certificate for HTTPS
     /// let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
@@ -1344,7 +1587,7 @@ mod tests {
         let b_key = SecretKey::from_bytes(&rng.random());
 
         // start server
-        let server = ServerBuilder::new("127.0.0.1:0".parse().unwrap()).spawn()?;
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap())).spawn()?;
 
         let addr = server.addr();
 
@@ -1453,10 +1696,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_subprotocol_entries() {
+        let entries = |values: &[&'static str]| {
+            subprotocol_entries(values.iter().copied()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            entries(&["iroh-relay-v2,iroh-relay-v1"]),
+            ["iroh-relay-v2", "iroh-relay-v1"]
+        );
+        assert_eq!(
+            entries(&[" iroh-relay-v1 , ", "", " ,iroh-relay-v2"]),
+            ["iroh-relay-v1", "iroh-relay-v2"]
+        );
+        // Whitespace-only or empty comma-separated values yield no entries, so upgrade
+        // validation rejects them.
+        assert!(entries(&["   "]).is_empty());
+        assert!(entries(&["", ","]).is_empty());
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn test_subprotocol_negotiation_picks_latest() -> Result {
-        let server = ServerBuilder::new("127.0.0.1:0".parse().unwrap()).spawn()?;
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap())).spawn()?;
         let addr = server.addr();
 
         for offered in [
@@ -1488,6 +1750,102 @@ mod tests {
         Ok(())
     }
 
+    /// Offering none of the supported versions gets HTTP 426 listing the versions we do
+    /// support, which clients can tell apart from other bad requests.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_subprotocol_negotiation_rejects_unsupported() -> Result {
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap())).spawn()?;
+        let addr = server.addr();
+
+        let io = hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(addr).await?);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.anyerr()?;
+        tokio::spawn(conn);
+        let request = Request::get(format!("/{RELAY_RELATIVE_PATH}"))
+            .header(http::header::HOST, addr.to_string())
+            .header(UPGRADE, WEBSOCKET_UPGRADE_PROTOCOL)
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_VERSION, SUPPORTED_WEBSOCKET_VERSION)
+            .header(SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(SEC_WEBSOCKET_PROTOCOL, "iroh-relay-v3")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .anyerr()?;
+        let response = sender.send_request(request).await.anyerr()?;
+
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(response.headers()[UPGRADE], WEBSOCKET_UPGRADE_PROTOCOL);
+        assert_eq!(
+            response.headers()[SEC_WEBSOCKET_PROTOCOL],
+            "iroh-relay-v2, iroh-relay-v1"
+        );
+
+        server.shutdown();
+        Ok(())
+    }
+
+    async fn negotiated_version(addr: SocketAddr) -> Result<HeaderValue> {
+        let (_stream, response) = tokio_websockets::ClientBuilder::new()
+            .uri(&format!("ws://{addr}/{RELAY_RELATIVE_PATH}"))
+            .anyerr()?
+            .add_header(
+                SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("iroh-relay-v3, iroh-relay-v2"),
+            )
+            .anyerr()?
+            .connect()
+            .await
+            .anyerr()?;
+        response
+            .headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .cloned()
+            .ok_or_else(|| n0_error::anyerr!("no {SEC_WEBSOCKET_PROTOCOL} in the response"))
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_set_relay_urls_binds_v3_to_the_new_urls() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let service = RelayService::builder().build().anyerr()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let _accept = n0_future::task::AbortOnDropHandle::new(tokio::spawn({
+            let service = service.clone();
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let service = service.clone();
+                    tokio::spawn(service.handle_connection(stream, None, Duration::from_secs(30)));
+                }
+            }
+        }));
+        let url: Url = format!("http://{addr}").parse().anyerr()?;
+        let client = ClientBuilder::new(
+            url.clone(),
+            SecretKey::from_bytes(&rng.random()),
+            DnsResolver::new(),
+        )
+        .tls_client_config(
+            CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+        )
+        .min_protocol_version(ProtocolVersion::V3);
+
+        assert_eq!(negotiated_version(addr).await?, "iroh-relay-v2");
+
+        service.set_relay_urls(RelayUrls::new(["http://relay.invalid".parse()?])?);
+        assert_eq!(negotiated_version(addr).await?, "iroh-relay-v3");
+        let err = client
+            .connect()
+            .await
+            .expect_err("signed URL is not a relay URL");
+        assert!(matches!(err, ConnectError::Handshake { .. }), "{err:#}");
+
+        service.set_relay_urls(RelayUrls::new([url.into()])?);
+        client.connect().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn test_https_clients_and_server() -> Result {
@@ -1500,7 +1858,7 @@ mod tests {
         let tls_config = make_tls_config();
 
         // start server
-        let mut server = ServerBuilder::new("127.0.0.1:0".parse().unwrap())
+        let mut server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
             .tls_config(Some(tls_config))
             .spawn()?;
 
@@ -1574,7 +1932,7 @@ mod tests {
     async fn make_test_client(client: tokio::io::DuplexStream, key: &SecretKey) -> Result<Conn> {
         let client = crate::client::streams::MaybeTlsStream::Test(client);
         let client = tokio_websockets::ClientBuilder::new().take_over(client);
-        let client = Conn::new(client, KeyCache::test(), key, Default::default()).await?;
+        let client = Conn::new(client, KeyCache::test(), key, Default::default(), None).await?;
         Ok(client)
     }
 
@@ -1859,7 +2217,7 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42u64);
 
         // Start server with a very short establish timeout.
-        let server = ServerBuilder::new("127.0.0.1:0".parse().unwrap())
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
             .establish_timeout(Duration::from_millis(500))
             .spawn()?;
 

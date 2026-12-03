@@ -2,13 +2,10 @@
 
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
 
-use hickory_server::proto::{
-    ProtoError,
-    rr::{Name, RecordSet, RecordType, RrKey},
-};
+use hickory_server::proto::rr::{LowerName, Name, RecordSet, RecordType, RrKey};
 use iroh_dns::pkarr::{SignedPacket, SignedPacketVerifyError, Timestamp};
 use lru::LruCache;
-use n0_error::{Result, StdResultExt};
+use n0_error::{Result, anyerr};
 use n0_mainline::{Dht, DhtBuilder, MutableItem};
 pub(crate) use signed_packets::Options;
 use tokio::sync::Mutex;
@@ -29,6 +26,17 @@ const DEFAULT_CACHE_CAPACITY: usize = 1024 * 1024;
 /// Default TTL for DHT cache entries
 const DHT_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// The answer of the pkarr zones to a DNS query.
+#[derive(Debug)]
+pub(crate) enum ZoneLookup {
+    /// The records of the queried name and type.
+    Found(Arc<RecordSet>),
+    /// The name exists, but has no records of the queried type.
+    NoData,
+    /// The name does not exist.
+    NxDomain,
+}
+
 /// Where a new pkarr packet comes from
 pub(crate) enum PacketSource {
     /// Received via HTTPS relay PUT
@@ -41,6 +49,10 @@ pub(crate) enum PacketSource {
 /// cache used for resolving DNS queries.
 #[derive(Debug, Clone)]
 pub(crate) struct ZoneStore {
+    /// Every DNS lookup locks the zone cache first.
+    ///
+    /// Decode a packet into a [`CachedZone`] before taking the lock, so that the decode does not
+    /// stall other lookups.
     cache: Arc<Mutex<ZoneCache>>,
     store: Arc<SignedPacketStore>,
     dht: Option<Dht>,
@@ -101,40 +113,45 @@ impl ZoneStore {
         pubkey: &PublicKeyBytes,
         name: &Name,
         record_type: RecordType,
-    ) -> Result<Option<Arc<RecordSet>>> {
+    ) -> Result<ZoneLookup> {
         trace!("store resolve");
 
         // Check cache first (short lock scope)
         {
             let mut cache = self.cache.lock().await;
-            if let Some(rset) = cache.resolve(pubkey, name, record_type) {
-                debug!(
-                    len = rset.records_without_rrsigs().count(),
-                    "resolved from cache"
-                );
-                return Ok(Some(rset));
+            // Every store update removes the zone from the cache, so a cached zone answers misses too.
+            if let Some(cached) = cache.resolve(pubkey, name, record_type) {
+                let lookup = cached?;
+                let len = match &lookup {
+                    ZoneLookup::Found(rset) => rset.records_without_rrsigs().count(),
+                    ZoneLookup::NoData | ZoneLookup::NxDomain => 0,
+                };
+                debug!(len, "resolved from cache");
+                return Ok(lookup);
             }
         }
 
         // Check persistent store
         if let Some(packet) = self.store.get(pubkey).await? {
             trace!(packet_timestamp = ?packet.timestamp(), "store hit");
+            let zone = CachedZone::from_signed_packet(&packet);
             let mut cache = self.cache.lock().await;
-            let result = cache.insert_and_resolve(&packet, name, record_type);
+            let result = cache.insert_and_resolve(*pubkey, zone, name, record_type);
             return match result {
-                Ok(Some(rset)) => {
+                Ok(ZoneLookup::Found(rset)) => {
                     debug!(
                         len = rset.records_without_rrsigs().count(),
                         "resolved from store"
                     );
-                    Ok(Some(rset))
+                    Ok(ZoneLookup::Found(rset))
                 }
-                Ok(None) => {
-                    debug!("resolved to zone, but no matching records in zone");
-                    Ok(None)
+                Ok(lookup) => {
+                    debug!(?lookup, "resolved to zone, but no matching records in zone");
+                    Ok(lookup)
                 }
                 Err(err) => {
-                    warn!("failed to retrieve zone after inserting in cache: {err:#?}");
+                    // The decode of the zone already logged a warning with the decode error.
+                    debug!("failed to retrieve zone after inserting in cache: {err:#?}");
                     Err(err)
                 }
             };
@@ -147,15 +164,13 @@ impl ZoneStore {
                 && let Ok(packet) = mutable_item_to_signed_packet(&item)
             {
                 debug!("DHT resolve successful {:?}", packet);
-                return self
-                    .cache
-                    .lock()
-                    .await
-                    .insert_and_resolve_dht(&packet, name, record_type);
+                let zone = CachedZone::from_signed_packet(&packet);
+                let mut cache = self.cache.lock().await;
+                return cache.insert_and_resolve_dht(*pubkey, zone, name, record_type);
             }
             debug!("DHT resolve failed");
         }
-        Ok(None)
+        Ok(ZoneLookup::NxDomain)
     }
 
     /// Get the latest signed packet for a pubkey.
@@ -209,6 +224,8 @@ struct ZoneCache {
     cache: LruCache<PublicKeyBytes, CachedZone>,
     /// Cache for DHT entries, this must have a finite TTL
     /// so we don't cache stale entries indefinitely.
+    ///
+    /// Every entry must have [`DHT_CACHE_TTL`] for the size hint of `iter` to be exact.
     #[debug("dht_cache")]
     dht_cache: TtlCache<PublicKeyBytes, CachedZone>,
     #[debug("metrics")]
@@ -227,12 +244,16 @@ impl ZoneCache {
         }
     }
 
+    /// Returns `None` if no zone is cached.
+    ///
+    /// Returns `Some(Err(_))` if the cached zone came from a packet that cannot be decoded. The
+    /// caller answers such lookups with `REFUSED` and does not decode the packet again.
     fn resolve(
         &mut self,
         pubkey: &PublicKeyBytes,
         name: &Name,
         record_type: RecordType,
-    ) -> Option<Arc<RecordSet>> {
+    ) -> Option<Result<ZoneLookup>> {
         let zone = if let Some(zone) = self.cache.get(pubkey) {
             trace!("cache hit {}", pubkey.to_z32());
             zone
@@ -241,54 +262,47 @@ impl ZoneCache {
             trace!("dht cache hit {}", pubkey.to_z32());
             zone
         };
-        zone.resolve(name, record_type)
+        Some(zone.resolve(name, record_type))
     }
 
     fn insert_and_resolve(
         &mut self,
-        signed_packet: &SignedPacket,
+        pubkey: PublicKeyBytes,
+        zone: CachedZone,
         name: &Name,
         record_type: RecordType,
-    ) -> Result<Option<Arc<RecordSet>>> {
-        let pubkey = PublicKeyBytes::from_signed_packet(signed_packet);
-        self.insert(signed_packet)?;
-        Ok(self.resolve(&pubkey, name, record_type))
+    ) -> Result<ZoneLookup> {
+        self.insert(pubkey, zone);
+        self.resolve(&pubkey, name, record_type)
+            .unwrap_or(Ok(ZoneLookup::NxDomain))
     }
 
     fn insert_and_resolve_dht(
         &mut self,
-        signed_packet: &SignedPacket,
+        pubkey: PublicKeyBytes,
+        zone: CachedZone,
         name: &Name,
         record_type: RecordType,
-    ) -> Result<Option<Arc<RecordSet>>> {
-        let pubkey = PublicKeyBytes::from_signed_packet(signed_packet);
-        let zone = CachedZone::from_signed_packet(signed_packet).anyerr()?;
+    ) -> Result<ZoneLookup> {
         let res = zone.resolve(name, record_type);
         self.dht_cache.insert(pubkey, zone, DHT_CACHE_TTL);
-        self.metrics
-            .cache_zones_dht
-            .set(self.dht_cache.iter().count() as i64);
-        Ok(res)
+        self.update_dht_cache_metric();
+        res
     }
 
-    fn insert(&mut self, signed_packet: &SignedPacket) -> Result<()> {
-        let pubkey = PublicKeyBytes::from_signed_packet(signed_packet);
+    /// Takes a decoded zone and not a packet, so that callers decode outside the cache lock.
+    fn insert(&mut self, pubkey: PublicKeyBytes, zone: CachedZone) {
         if self
             .cache
             .peek(&pubkey)
-            .map(|old| old.is_newer_than(signed_packet))
+            .map(|old| old.is_newer_than(&zone))
             .unwrap_or(false)
         {
             trace!("insert skip: cached is newer");
-            Ok(())
         } else {
-            self.cache.put(
-                pubkey,
-                CachedZone::from_signed_packet(signed_packet).anyerr()?,
-            );
+            self.cache.put(pubkey, zone);
             self.metrics.cache_zones.set(self.cache.len() as i64);
             trace!("inserted into cache");
-            Ok(())
         }
     }
 
@@ -296,35 +310,287 @@ impl ZoneCache {
         self.cache.pop(pubkey);
         self.dht_cache.remove(pubkey);
         self.metrics.cache_zones.set(self.cache.len() as i64);
-        self.metrics
-            .cache_zones_dht
-            .set(self.dht_cache.iter().count() as i64);
+        self.update_dht_cache_metric();
+    }
+
+    /// Sets the `cache_zones_dht` metric to the number of unexpired zones in the DHT cache.
+    fn update_dht_cache_metric(&mut self) {
+        // All entries have the same TTL, so `iter` drops every expired entry and its size hint is
+        // exact. Counting the iterator would walk the whole cache under the lock of every lookup.
+        let len = self.dht_cache.iter().size_hint().0;
+        self.metrics.cache_zones_dht.set(len as i64);
     }
 }
 
 #[derive(Debug)]
 struct CachedZone {
     timestamp: Timestamp,
-    records: BTreeMap<RrKey, Arc<RecordSet>>,
+    records: Option<BTreeMap<RrKey, Arc<RecordSet>>>,
 }
 
 impl CachedZone {
-    fn from_signed_packet(signed_packet: &SignedPacket) -> Result<Self, ProtoError> {
-        let (_label, records) =
-            signed_packet_to_hickory_records_without_origin(signed_packet, |_| true)?;
-        Ok(Self {
+    fn from_signed_packet(signed_packet: &SignedPacket) -> Self {
+        // An undecodable packet is cached without records, so it is not decoded again per query.
+        let records = signed_packet_to_hickory_records_without_origin(signed_packet, |_| true)
+            .map(|(_label, records)| records)
+            .inspect_err(|err| warn!("failed to decode signed packet into zone: {err:#?}"))
+            .ok();
+        Self {
             records,
             timestamp: signed_packet.timestamp(),
-        })
+        }
     }
 
-    fn is_newer_than(&self, signed_packet: &SignedPacket) -> bool {
-        self.timestamp > signed_packet.timestamp()
+    fn is_newer_than(&self, other: &CachedZone) -> bool {
+        self.timestamp > other.timestamp
     }
 
-    fn resolve(&self, name: &Name, record_type: RecordType) -> Option<Arc<RecordSet>> {
+    fn resolve(&self, name: &Name, record_type: RecordType) -> Result<ZoneLookup> {
         trace!(name=%name, typ=%record_type, "resolve in zone");
+        let records = self
+            .records
+            .as_ref()
+            .ok_or_else(|| anyerr!("the packet of the zone cannot be decoded"))?;
         let key = RrKey::new(name.into(), record_type);
-        self.records.get(&key).cloned()
+        if let Some(rset) = records.get(&key) {
+            return Ok(ZoneLookup::Found(rset.clone()));
+        }
+        // A name with records of other types, or with names below it, exists (RFC 8020).
+        let name = LowerName::from(name);
+        if records.keys().any(|key| name.zone_of(key.name())) {
+            Ok(ZoneLookup::NoData)
+        } else {
+            Ok(ZoneLookup::NxDomain)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Instant,
+    };
+
+    use hickory_server::{
+        net::xfer::Protocol,
+        proto::{
+            op::{Message, Query, ResponseCode},
+            serialize::binary::BinDecodable,
+        },
+        server::Request,
+    };
+    use iroh_base::{PublicKey, SecretKey};
+    use n0_error::StdResultExt;
+    use n0_tracing_test::traced_test;
+    use simple_dns::{
+        CLASS, Packet, ResourceRecord,
+        rdata::{NULL, RData},
+    };
+    use tracing::Instrument;
+
+    use super::*;
+    use crate::{config::Config, dns::DnsHandler};
+
+    /// Decodes `packet` and inserts the zone into the DHT cache.
+    fn insert_dht(cache: &mut ZoneCache, packet: &SignedPacket, name: &Name) -> Result<ZoneLookup> {
+        let pubkey = PublicKeyBytes::from_signed_packet(packet);
+        let zone = CachedZone::from_signed_packet(packet);
+        cache.insert_and_resolve_dht(pubkey, zone, name, RecordType::TXT)
+    }
+
+    /// Builds a packet that simple-dns accepts and hickory cannot decode.
+    fn undecodable_packet(public_key: &PublicKey) -> Result<SignedPacket> {
+        let mut dns_packet = Packet::new_reply(0);
+        dns_packet.answers.push(ResourceRecord::new(
+            simple_dns::Name::new_unchecked(&public_key.to_z32()).into_owned(),
+            CLASS::IN,
+            30,
+            RData::NULL(RecordType::TLSA.into(), NULL::new(b"x").anyerr()?),
+        ));
+        let packet = SignedPacket::from_parts_unchecked(
+            public_key.as_bytes(),
+            &[0u8; 64],
+            Timestamp::now(),
+            &dns_packet.build_bytes_vec().anyerr()?,
+        )?;
+        assert!(signed_packet_to_hickory_records_without_origin(&packet, |_| true).is_err());
+        Ok(packet)
+    }
+
+    #[test]
+    fn dht_zone_insert_cost_is_independent_of_cache_size() -> Result {
+        const CACHED_ZONES: u64 = 50_000;
+        const INSERTS: u32 = 1_000;
+        let secret_key = SecretKey::generate();
+        let packet =
+            SignedPacket::from_txt_strings(&secret_key, "_iroh", ["relay=https://relay"], 30)?;
+        let name = Name::from_labels(["_iroh"]).anyerr()?;
+        let mut empty = ZoneCache::new(DEFAULT_CACHE_CAPACITY, Default::default());
+        let mut full = ZoneCache::new(DEFAULT_CACHE_CAPACITY, Default::default());
+        for i in 0..CACHED_ZONES {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&i.to_be_bytes());
+            let zone = CachedZone {
+                timestamp: Timestamp::now(),
+                records: Some(BTreeMap::new()),
+            };
+            let pubkey = PublicKeyBytes::new_unchecked(key);
+            full.dht_cache.insert(pubkey, zone, DHT_CACHE_TTL);
+        }
+
+        let timed_insert = |cache: &mut ZoneCache| -> Result<Duration> {
+            let start = Instant::now();
+            insert_dht(cache, &packet, &name)?;
+            Ok(start.elapsed())
+        };
+        let mut empty_time = Duration::ZERO;
+        let mut full_time = Duration::ZERO;
+        for _ in 0..INSERTS {
+            empty_time += timed_insert(&mut empty)?;
+            full_time += timed_insert(&mut full)?;
+        }
+        assert!(
+            full_time < 3 * empty_time,
+            "{INSERTS} inserts took {full_time:?} with {CACHED_ZONES} cached DHT zones, \
+             {empty_time:?} with none"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dht_cache_metric_counts_zones() -> Result {
+        let metrics = Arc::new(Metrics::default());
+        let mut cache = ZoneCache::new(DEFAULT_CACHE_CAPACITY, metrics.clone());
+        let name = Name::from_labels(["_iroh"]).anyerr()?;
+        let mut packets = Vec::new();
+        for _ in 0..3 {
+            let secret_key = SecretKey::generate();
+            let packet =
+                SignedPacket::from_txt_strings(&secret_key, "_iroh", ["relay=https://relay"], 30)?;
+            insert_dht(&mut cache, &packet, &name)?;
+            packets.push(packet);
+        }
+        assert_eq!(metrics.cache_zones_dht.get(), 3);
+
+        insert_dht(&mut cache, &packets[0], &name)?;
+        assert_eq!(metrics.cache_zones_dht.get(), 3);
+
+        cache.remove(&PublicKeyBytes::from_signed_packet(&packets[1]));
+        assert_eq!(metrics.cache_zones_dht.get(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_record_lookup_keeps_cached_zone() -> Result {
+        let store = ZoneStore::in_memory(Options::default(), Arc::new(Metrics::default()))?;
+        let secret_key = SecretKey::generate();
+        let packet = SignedPacket::from_txt_strings(
+            &secret_key,
+            "_iroh",
+            ["relay=https://relay.example"],
+            30,
+        )?;
+        let pubkey = PublicKeyBytes::from_signed_packet(&packet);
+        let name = Name::from_labels(["_iroh"]).anyerr()?;
+        store.insert(packet, PacketSource::PkarrPublish).await?;
+
+        let cached = store.resolve(&pubkey, &name, RecordType::TXT).await?;
+        let missing = store.resolve(&pubkey, &name, RecordType::A).await?;
+        let after = store.resolve(&pubkey, &name, RecordType::TXT).await?;
+
+        assert!(matches!(missing, ZoneLookup::NoData));
+        let (ZoneLookup::Found(cached), ZoneLookup::Found(after)) = (cached, after) else {
+            panic!("the zone has a TXT record");
+        };
+        assert!(
+            Arc::ptr_eq(&cached, &after),
+            "a lookup of a missing record rebuilt the cached zone"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn undecodable_packet_gets_refused_and_stays_in_cache() -> Result {
+        let metrics = Arc::new(Metrics::default());
+        let store = ZoneStore::in_memory(Options::default(), metrics.clone())?;
+        let dns_handler = DnsHandler::new(store.clone(), &Config::default().dns, metrics)?;
+        let public_key = SecretKey::generate().public();
+        let packet = undecodable_packet(&public_key)?;
+        let pubkey = PublicKeyBytes::from_signed_packet(&packet);
+        store.insert(packet, PacketSource::PkarrPublish).await?;
+        let name = Name::from_utf8(format!("{}.irohdns.example.", public_key.to_z32())).anyerr()?;
+        let mut query = Message::query();
+        query.add_query(Query::query(name, RecordType::TLSA));
+        let query = query.to_vec().anyerr()?;
+        let request = || {
+            Request::from_bytes(
+                query.clone(),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+                Protocol::Udp,
+            )
+            .anyerr()
+        };
+
+        // The first lookup decodes the packet and caches the zone without records.
+        let response = dns_handler.answer_request(request()?).await?;
+
+        let response = Message::from_bytes(&response).anyerr()?;
+        assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+        assert!(
+            matches!(
+                store
+                    .cache
+                    .lock()
+                    .await
+                    .resolve(&pubkey, &Name::root(), RecordType::TLSA),
+                Some(Err(_))
+            ),
+            "the undecodable zone was not cached"
+        );
+
+        // The second lookup gets its answer from the cached zone.
+        let response = dns_handler.answer_request(request()?).await?;
+        let response = Message::from_bytes(&response).anyerr()?;
+        assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn cache_miss_decodes_outside_the_cache_lock() -> Result {
+        let store = ZoneStore::in_memory(Options::default(), Arc::new(Metrics::default()))?;
+        let packet = undecodable_packet(&SecretKey::generate().public())?;
+        let pubkey = PublicKeyBytes::from_signed_packet(&packet);
+        store.insert(packet, PacketSource::PkarrPublish).await?;
+
+        // The lookup queues on the lock and the test queues behind it. The lookup releases the
+        // lock after its cache check, so the test holds it while the lookup reads the store.
+        let guard = store.cache.lock().await;
+        let lookup = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .resolve(&pubkey, &Name::root(), RecordType::TLSA)
+                    .await
+            }
+            .in_current_span()
+        });
+        tokio::task::yield_now().await;
+        drop(guard);
+        let guard = store.cache.lock().await;
+
+        // The decode of this packet logs a warning. The warning must appear while the test holds
+        // the lock.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !logs_contain("failed to decode signed packet into zone") {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .std_context("the lookup did not decode the packet while the cache was locked")?;
+        drop(guard);
+        assert!(lookup.await.anyerr()?.is_err());
+        Ok(())
     }
 }

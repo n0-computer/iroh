@@ -11,13 +11,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use n0_error::AnyError;
-#[cfg(not(wasm_browser))]
-use n0_error::anyerr;
+use n0_error::{AnyError, anyerr};
 use n0_future::{Sink, Stream, ready};
 #[cfg(not(wasm_browser))]
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracing::warn;
 
 use crate::ExportKeyingMaterial;
 
@@ -162,8 +159,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for WsBytesFramed<T> {
                         continue; // Responding appropriately to these is done inside of tokio_websockets/browser impls
                     }
                     if !msg.is_binary() {
-                        warn!(?msg, "Got websocket message of unsupported type, skipping.");
-                        continue;
+                        return Poll::Ready(Some(Err(anyerr!(
+                            "websocket message of unsupported type"
+                        ))));
                     }
                     return Poll::Ready(Some(Ok(msg.into_payload().into())));
                 }
@@ -177,16 +175,11 @@ impl Stream for WsBytesFramed {
     type Item = Result<Bytes, StreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            match ready!(Pin::new(&mut self.io).poll_next(cx)) {
-                None => return Poll::Ready(None),
-                Some(ws_stream_wasm::WsMessage::Binary(msg)) => {
-                    return Poll::Ready(Some(Ok(msg.into())));
-                }
-                Some(msg) => {
-                    warn!(?msg, "Got websocket message of unsupported type, skipping.");
-                    continue;
-                }
+        match ready!(Pin::new(&mut self.io).poll_next(cx)) {
+            None => Poll::Ready(None),
+            Some(ws_stream_wasm::WsMessage::Binary(msg)) => Poll::Ready(Some(Ok(msg.into()))),
+            Some(ws_stream_wasm::WsMessage::Text(_)) => {
+                Poll::Ready(Some(Err(anyerr!("websocket message of unsupported type"))))
             }
         }
     }
