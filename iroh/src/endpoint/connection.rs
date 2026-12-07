@@ -1162,6 +1162,16 @@ impl Connection<HandshakeCompleted> {
         &self.data.info.alpn
     }
 
+    /// Returns the TLS key exchange group negotiated in the handshake.
+    #[cfg(test)]
+    pub(crate) fn key_exchange_group(&self) -> rustls::NamedGroup {
+        self.inner
+            .handshake_data()
+            .and_then(|data| data.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+            .and_then(|data| data.negotiated_key_exchange_group)
+            .expect("a completed TLS 1.3 handshake has a key exchange group")
+    }
+
     /// Returns the [`EndpointId`] from the peer's TLS certificate.
     ///
     /// The [`PublicKey`] of an endpoint is also known as an [`EndpointId`].  This [`PublicKey`] is
@@ -1833,6 +1843,180 @@ mod tests {
 
         server.close().await;
         client.close().await;
+        Ok(())
+    }
+
+    /// Connects two endpoints that both use `provider` and returns the negotiated key exchange
+    /// group as seen by the client and by the server.
+    #[cfg(with_crypto_provider)]
+    async fn negotiated_key_exchange_groups(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> Result<(rustls::NamedGroup, rustls::NamedGroup)> {
+        let provider = std::sync::Arc::new(provider);
+        let server = Endpoint::builder(presets::Minimal)
+            .crypto_provider(provider.clone())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .crypto_provider(provider)
+            .bind()
+            .await?;
+
+        let (conn_client, conn_server) = tokio::join!(
+            async { client.connect(server.addr(), TEST_ALPN).await.unwrap() },
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+        let groups = (
+            conn_client.key_exchange_group(),
+            conn_server.key_exchange_group(),
+        );
+
+        client.close().await;
+        server.close().await;
+        Ok(groups)
+    }
+
+    /// Connects twice with endpoints that both use `provider`. The second connection resumes
+    /// the first one's session and sends 0-RTT data. Returns the key exchange group of the
+    /// second connection as seen by the client and by the server.
+    #[cfg(with_crypto_provider)]
+    async fn negotiated_key_exchange_groups_0rtt(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> Result<(rustls::NamedGroup, rustls::NamedGroup)> {
+        let provider = std::sync::Arc::new(provider);
+        let server = Endpoint::builder(presets::Minimal)
+            .crypto_provider(provider.clone())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .crypto_provider(provider)
+            .bind()
+            .await?;
+
+        // Echoes one stream per connection and records each connection's group.
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let mut groups = Vec::new();
+                for _ in 0..2 {
+                    let incoming = server.accept().await.context("server closed")?;
+                    let zrtt_conn = incoming.accept().anyerr()?.into_0rtt();
+                    let (mut send, mut recv) = zrtt_conn.accept_bi().await.anyerr()?;
+                    let data = recv.read_to_end(1_000).await.anyerr()?;
+                    send.write_all(&data).await.anyerr()?;
+                    send.finish().anyerr()?;
+                    let conn = zrtt_conn
+                        .handshake_completed()
+                        .await
+                        .context("server handshake completed")?;
+                    groups.push(conn.key_exchange_group());
+                    conn.closed().await;
+                }
+                n0_error::Ok(groups)
+            }
+        });
+
+        // The first connection gives the client a session ticket.
+        connect_client_0rtt_expect_err(&client, server.addr()).await?;
+
+        let zrtt_conn = client
+            .connect_with_opts(server.addr(), TEST_ALPN, ConnectOptions::new())
+            .await
+            .context("connect")?
+            .into_0rtt()
+            .ok()
+            .context("into_0rtt")?;
+        let (mut send, mut recv) = zrtt_conn.open_bi().await.anyerr()?;
+        send.write_all(b"hello").await.anyerr()?;
+        send.finish().anyerr()?;
+        let ZeroRttStatus::Accepted(conn) = zrtt_conn
+            .handshake_completed()
+            .await
+            .context("client handshake completed")?
+        else {
+            panic!("server rejected 0-RTT");
+        };
+        assert_eq!(recv.read_to_end(1_000).await.anyerr()?, b"hello");
+        let client_group = conn.key_exchange_group();
+        conn.close(0u32.into(), b"thx");
+
+        let server_groups = server_task.await.anyerr()??;
+        client.close().await;
+        server.close().await;
+        Ok((client_group, server_groups[1]))
+    }
+
+    #[cfg(feature = "tls-ring")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_classical_0rtt() -> Result {
+        use rustls::crypto::ring;
+
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![ring::kx_group::X25519],
+            ..ring::default_provider()
+        };
+        let x25519 = rustls::NamedGroup::X25519;
+        assert_eq!(
+            negotiated_key_exchange_groups_0rtt(provider).await?,
+            (x25519, x25519)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "tls-aws-lc-rs")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_post_quantum_hybrid_0rtt() -> Result {
+        use rustls::crypto::aws_lc_rs;
+
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        };
+        let hybrid = rustls::NamedGroup::X25519MLKEM768;
+        assert_eq!(
+            negotiated_key_exchange_groups_0rtt(provider).await?,
+            (hybrid, hybrid)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "tls-ring")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_classical() -> Result {
+        use rustls::crypto::ring;
+
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![ring::kx_group::X25519],
+            ..ring::default_provider()
+        };
+        let x25519 = rustls::NamedGroup::X25519;
+        assert_eq!(
+            negotiated_key_exchange_groups(provider).await?,
+            (x25519, x25519)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "tls-aws-lc-rs")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_post_quantum_hybrid() -> Result {
+        use rustls::crypto::aws_lc_rs;
+
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        };
+        let hybrid = rustls::NamedGroup::X25519MLKEM768;
+        assert_eq!(
+            negotiated_key_exchange_groups(provider).await?,
+            (hybrid, hybrid)
+        );
         Ok(())
     }
 }
