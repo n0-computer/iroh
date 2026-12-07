@@ -1848,20 +1848,21 @@ mod tests {
 
     /// Connects two endpoints that both use `provider` and returns the negotiated key exchange
     /// group as seen by the client and by the server.
+    ///
+    /// With `None`, both endpoints use the crypto provider iroh picks from its features.
     #[cfg(with_crypto_provider)]
     async fn negotiated_key_exchange_groups(
-        provider: rustls::crypto::CryptoProvider,
+        provider: Option<rustls::crypto::CryptoProvider>,
     ) -> Result<(rustls::NamedGroup, rustls::NamedGroup)> {
-        let provider = std::sync::Arc::new(provider);
-        let server = Endpoint::builder(presets::Minimal)
-            .crypto_provider(provider.clone())
-            .alpns(vec![TEST_ALPN.to_vec()])
-            .bind()
-            .await?;
-        let client = Endpoint::builder(presets::Minimal)
-            .crypto_provider(provider)
-            .bind()
-            .await?;
+        let mut server = Endpoint::builder(presets::Minimal).alpns(vec![TEST_ALPN.to_vec()]);
+        let mut client = Endpoint::builder(presets::Minimal);
+        if let Some(provider) = provider {
+            let provider = std::sync::Arc::new(provider);
+            server = server.crypto_provider(provider.clone());
+            client = client.crypto_provider(provider);
+        }
+        let server = server.bind().await?;
+        let client = client.bind().await?;
 
         let (conn_client, conn_server) = tokio::join!(
             async { client.connect(server.addr(), TEST_ALPN).await.unwrap() },
@@ -1996,7 +1997,7 @@ mod tests {
         };
         let x25519 = rustls::NamedGroup::X25519;
         assert_eq!(
-            negotiated_key_exchange_groups(provider).await?,
+            negotiated_key_exchange_groups(Some(provider)).await?,
             (x25519, x25519)
         );
         Ok(())
@@ -2014,7 +2015,24 @@ mod tests {
         };
         let hybrid = rustls::NamedGroup::X25519MLKEM768;
         assert_eq!(
-            negotiated_key_exchange_groups(provider).await?,
+            negotiated_key_exchange_groups(Some(provider)).await?,
+            (hybrid, hybrid)
+        );
+        Ok(())
+    }
+
+    /// With the crypto provider iroh picks from its default features, two iroh endpoints
+    /// agree on the post-quantum hybrid key exchange. This also holds with only aws-lc-rs.
+    #[cfg(any(
+        feature = "tls-ring-ml-kem",
+        all(feature = "tls-aws-lc-rs", not(feature = "tls-ring"))
+    ))]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_default_is_post_quantum_hybrid() -> Result {
+        let hybrid = rustls::NamedGroup::X25519MLKEM768;
+        assert_eq!(
+            negotiated_key_exchange_groups(None).await?,
             (hybrid, hybrid)
         );
         Ok(())
