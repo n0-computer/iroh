@@ -624,7 +624,7 @@ impl Accepting {
     ///
     /// [`RecvStream::is_0rtt`]: crate::endpoint::RecvStream::is_0rtt
     pub fn into_0rtt(self) -> IncomingZeroRttConnection {
-        let (noq_conn, zrtt_accepted) = self
+        let (noq_conn, _zrtt_accepted) = self
             .inner
             .into_0rtt()
             .expect("incoming connections can always be converted to 0-RTT");
@@ -632,7 +632,13 @@ impl Accepting {
         let accepted: BoxFuture<_> = Box::pin({
             let noq_conn = noq_conn.clone();
             async move {
-                let _ = zrtt_accepted.await;
+                // On a server, `_zrtt_accepted` resolves `false` both on success and when the
+                // connection is lost before the client's Finished, so it can't tell the two apart.
+                // `authenticated()` can: it only succeeds once the client's Finished has arrived.
+                noq_conn
+                    .authenticated()
+                    .await
+                    .map_err(|source| e!(ConnectingError::ConnectionError { source }))?;
                 let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
                 Ok(conn)
             }
@@ -1584,6 +1590,63 @@ mod tests {
             .instrument(trace_span!("connect3"))
             .await
             .context("client connect 3")?;
+
+        tokio::join!(client.close(), server.close());
+        Ok(())
+    }
+
+    /// A resumed 0-RTT connection whose client never sends its Finished must not come out of
+    /// `IncomingZeroRttConnection::handshake_completed` as a `Connection`.
+    ///
+    /// The server holds on to the resumed connection's `Incoming` without answering it while the
+    /// client gives up, so the client never sees the ServerHello and never sends its Finished.
+    /// Regression test for <https://github.com/n0-computer/iroh/issues/4733>.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_0rtt_handshake_completed_errs_if_handshake_never_completes() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42);
+        let server = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&rng.random()))
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::bind(presets::Minimal).await?;
+
+        // A full handshake and a round trip to leave the client with a session ticket.
+        let echo = async {
+            let conn = server.accept().await.context("no incoming")?.await?;
+            let (mut send, mut recv) = conn.accept_bi().await.anyerr()?;
+            let data = recv.read_to_end(1_000).await.anyerr()?;
+            send.write_all(&data).await.anyerr()?;
+            send.finish().anyerr()?;
+            conn.closed().await;
+            n0_error::Ok(())
+        };
+        let (echoed, connected) =
+            tokio::join!(echo, connect_client_0rtt_expect_err(&client, server.addr()));
+        echoed?;
+        connected?;
+
+        // The client resumes with 0-RTT, and gives up before the server has answered.
+        let zrtt_conn = client
+            .connect_with_opts(server.addr(), TEST_ALPN, ConnectOptions::new())
+            .await?
+            .into_0rtt()
+            .ok()
+            .context("client holds no session ticket")?;
+        let incoming = server.accept().await.context("no incoming")?;
+        zrtt_conn.close(0u32.into(), b"gave up");
+
+        let res = incoming
+            .accept()
+            .anyerr()?
+            .into_0rtt()
+            .handshake_completed()
+            .await;
+        assert!(
+            res.is_err(),
+            "handshake_completed returned a connection for an incomplete handshake"
+        );
 
         tokio::join!(client.close(), server.close());
         Ok(())
