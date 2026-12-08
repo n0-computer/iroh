@@ -1845,10 +1845,7 @@ mod tests {
 
     /// A client with iroh-relay's default provider negotiates the post-quantum hybrid key
     /// exchange with a relay server.
-    #[cfg(any(
-        feature = "tls-ring-ml-kem",
-        all(feature = "tls-aws-lc-rs", not(feature = "tls-ring"))
-    ))]
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
     #[tokio::test]
     #[traced_test]
     async fn test_https_key_exchange_post_quantum_hybrid() -> Result {

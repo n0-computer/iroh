@@ -224,17 +224,21 @@ pub type ServerCertVerifierBuilder = Arc<
 
 /// Returns the default crypto provider, if enabled via a feature flag.
 ///
-/// Prefers `ring` over `aws-lc-rs` if both are enabled.
-#[cfg(all(feature = "tls-ring", not(feature = "tls-ring-ml-kem")))]
+/// Prefers `aws-lc-rs` over `ring` if both are enabled.
+#[cfg(all(
+    feature = "tls-ring",
+    not(feature = "tls-ring-ml-kem"),
+    not(feature = "tls-aws-lc-rs")
+))]
 pub fn default_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
 /// Returns the default crypto provider, if enabled via a feature flag.
 ///
-/// Prefers `ring` over `aws-lc-rs` if both are enabled. With `ring`, the provider offers the
+/// Prefers `aws-lc-rs` over `ring` if both are enabled. With `ring`, the provider offers the
 /// post-quantum hybrid key exchange X25519MLKEM768 first.
-#[cfg(feature = "tls-ring-ml-kem")]
+#[cfg(all(feature = "tls-ring-ml-kem", not(feature = "tls-aws-lc-rs")))]
 pub fn default_provider() -> Arc<CryptoProvider> {
     let ring = rustls::crypto::ring::default_provider();
     let mut kx_groups = vec![noq::crypto::rustls::X25519MLKEM768];
@@ -244,8 +248,8 @@ pub fn default_provider() -> Arc<CryptoProvider> {
 
 /// Returns the default crypto provider, if enabled via a feature flag.
 ///
-/// Prefers `ring` over `aws-lc-rs` if both are enabled.
-#[cfg(all(feature = "tls-aws-lc-rs", not(feature = "tls-ring")))]
+/// Prefers `aws-lc-rs` over `ring` if both are enabled.
+#[cfg(feature = "tls-aws-lc-rs")]
 pub fn default_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }

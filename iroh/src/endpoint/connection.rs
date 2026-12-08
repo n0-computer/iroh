@@ -2022,11 +2022,8 @@ mod tests {
     }
 
     /// With the crypto provider iroh picks from its default features, two iroh endpoints
-    /// agree on the post-quantum hybrid key exchange. This also holds with only aws-lc-rs.
-    #[cfg(any(
-        feature = "tls-ring-ml-kem",
-        all(feature = "tls-aws-lc-rs", not(feature = "tls-ring"))
-    ))]
+    /// agree on the post-quantum hybrid key exchange. This also holds with aws-lc-rs.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
     #[tokio::test]
     #[traced_test]
     async fn test_key_exchange_group_default_is_post_quantum_hybrid() -> Result {
