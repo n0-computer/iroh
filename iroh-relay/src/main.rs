@@ -295,8 +295,11 @@ impl TryFrom<AccessConfig> for Arc<dyn iroh_relay::server::DynAccessControl> {
             AccessConfig::Allowlist(allow_list) => Ok(Arc::new(AllowlistAccess(allow_list))),
             AccessConfig::Denylist(deny_list) => Ok(Arc::new(DenylistAccess(deny_list))),
             AccessConfig::Http(mut config) => {
+                let tls_config = CaTlsConfig::system()
+                    .client_config(iroh_relay::tls::default_provider())
+                    .std_context("access control TLS config")?;
                 let client = reqwest::Client::builder()
-                    .use_rustls_tls()
+                    .tls_backend_preconfigured(tls_config)
                     .build()
                     .expect("request client builder");
                 // Allow to set bearer token via environment variable as well.
@@ -685,16 +688,6 @@ async fn main() -> Result<()> {
         .with(EnvFilter::from_default_env())
         .init();
 
-    // Install `ring` as default crypto provider for rustls.
-    // This helps when both the tls-ring and tls-aws-lc-rs features are enabled,
-    // otherwise some crypto operations would panic because rustls can't determine
-    // a default provider.
-    // `ring` is enabled by the `tls-ring` feature, which is included in the `server` feature,
-    // which is required for the main.rs binary. Therefore, this does not need any feature flags.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("failed to set default crypto provider");
-
     let cli = Cli::parse();
     let mut cfg = Config::load(&cli).await?;
     if cfg.enable_quic_addr_discovery && cfg.tls.is_none() {
@@ -728,12 +721,11 @@ async fn main() -> Result<()> {
 }
 
 async fn load_cert_config(tls: &TlsConfig) -> Result<relay::CertConfig> {
-    let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocols supported by ring")
-    .with_no_client_auth();
+    let server_config =
+        rustls::ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocols supported by the default provider")
+            .with_no_client_auth();
     let cert_config = match tls.cert_mode {
         CertMode::Manual => {
             let cert_path = tls.cert_path();

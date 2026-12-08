@@ -128,7 +128,7 @@ axum = { version = "0.8", features = ["ws"] }
 cfg_aliases = "0.2.2"
 
 [features]
-default = ["metrics", "tls-ring"]
+default = ["metrics", "tls-ring-ml-kem"]
 # Enables fetching TLS trust anchors from the operating system
 platform-verifier = ["dep:rustls-platform-verifier"]
 server = [
@@ -153,7 +153,8 @@ server = [
     "noq/runtime-tokio",
     "dep:iroh-metrics",
     "iroh-metrics/service",
-    "tls-ring",
+    "platform-verifier",
+    "tls-ring-ml-kem",
 ]
 metrics = ["iroh-metrics?/metrics"]
 test-utils = []
@@ -164,9 +165,14 @@ tls-ring = [
     "tokio-websockets/ring",
     "iroh-dns/tls-ring",
 ]
+# Prefer the post-quantum hybrid key exchange X25519MLKEM768. Implies `tls-ring`.
+tls-ring-ml-kem = ["tls-ring", "noq/ring-ml-kem"]
+# Use aws-lc-rs as the crypto backend, unless `ring` is also enabled.
+# Prefers the post-quantum hybrid key exchange X25519MLKEM768.
 tls-aws-lc-rs = [
     "noq/aws-lc-rs",
     "rustls/aws-lc-rs",
+    "rustls/prefer-post-quantum",
     "tokio-rustls/aws-lc-rs",
     "tokio-websockets/aws_lc_rs",
     "iroh-dns/tls-aws-lc-rs",
