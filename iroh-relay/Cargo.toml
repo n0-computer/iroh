@@ -167,7 +167,7 @@ tls-ring = [
 ]
 # Prefer the post-quantum hybrid key exchange X25519MLKEM768. Implies `tls-ring`.
 tls-ring-ml-kem = ["tls-ring", "noq/ring-ml-kem"]
-# Use aws-lc-rs as the crypto backend, also if `ring` is enabled.
+# Use aws-lc-rs as the crypto backend, even if `ring` is also enabled.
 # Prefers the post-quantum hybrid key exchange X25519MLKEM768.
 tls-aws-lc-rs = [
     "noq/aws-lc-rs",
