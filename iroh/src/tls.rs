@@ -34,6 +34,9 @@ pub use iroh_relay::tls::default_provider;
 /// I think 150KB is an acceptable default upper limit for such a cache.
 pub(crate) const DEFAULT_MAX_TLS_TICKETS: usize = 8 * 32;
 
+/// Default incoming session-cache capacity, matching rustls's default.
+pub(crate) const DEFAULT_MAX_SERVER_TLS_SESSIONS: usize = 256;
+
 /// Configuration for TLS.
 ///
 /// The main point of this struct is to keep state that should be kept the same
@@ -110,11 +113,17 @@ impl TlsConfig {
     pub(crate) fn make_server_config(
         &self,
         keylog: bool,
+        max_sessions: usize,
     ) -> Result<QuicServerConfig, TlsConfigError> {
         let mut crypto = rustls::ServerConfig::builder_with_provider(self.crypto_provider.clone())
             .with_protocol_versions(verifier::PROTOCOL_VERSIONS)?
             .with_client_cert_verifier(self.client_verifier.clone())
             .with_cert_resolver(self.cert_resolver.clone());
+        crypto.session_storage = if max_sessions == 0 {
+            Arc::new(rustls::server::NoServerSessionStorage {})
+        } else {
+            rustls::server::ServerSessionMemoryCache::new(max_sessions)
+        };
         if keylog {
             warn!("enabling SSLKEYLOGFILE for TLS pre-master keys");
             crypto.key_log = Arc::new(rustls::KeyLogFile::new());

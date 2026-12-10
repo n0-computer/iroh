@@ -2183,7 +2183,9 @@ mod tests {
             crypto_provider.clone(),
         );
         let static_config = StaticConfig {
-            server_config: tls_config.make_server_config(false).unwrap(),
+            server_config: tls_config
+                .make_server_config(false, tls::DEFAULT_MAX_SERVER_TLS_SESSIONS)
+                .unwrap(),
             client_config: tls_config.make_client_config(false).unwrap(),
             tls_config,
             token_key: Arc::new(RustlsTokenKey::new(rng, &crypto_provider).unwrap()),
@@ -2599,7 +2601,9 @@ mod tests {
         );
         let keylog = true;
         let static_config = StaticConfig {
-            server_config: tls_config.make_server_config(keylog).unwrap(),
+            server_config: tls_config
+                .make_server_config(keylog, tls::DEFAULT_MAX_SERVER_TLS_SESSIONS)
+                .unwrap(),
             client_config: tls_config.make_client_config(keylog).unwrap(),
             tls_config,
             token_key: Arc::new(RustlsTokenKey::new(&mut rand::rng(), &crypto_provider).unwrap()),

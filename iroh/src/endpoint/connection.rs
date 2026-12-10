@@ -1398,8 +1398,18 @@ mod tests {
     const TEST_ALPN: &[u8] = b"n0/iroh/test";
 
     async fn spawn_0rtt_server(secret_key: SecretKey, log_span: tracing::Span) -> Result<Endpoint> {
-        let server = Endpoint::builder(presets::Minimal)
-            .secret_key(secret_key)
+        spawn_0rtt_server_with_builder(
+            Endpoint::builder(presets::Minimal).secret_key(secret_key),
+            log_span,
+        )
+        .await
+    }
+
+    async fn spawn_0rtt_server_with_builder(
+        builder: crate::endpoint::Builder,
+        log_span: tracing::Span,
+    ) -> Result<Endpoint> {
+        let server = builder
             .alpns(vec![TEST_ALPN.to_vec()])
             .bind()
             .instrument(log_span.clone())
@@ -1537,6 +1547,43 @@ mod tests {
         server.close().await;
 
         Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_0rtt_server_session_cache_capacity() -> Result {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for capacity in [0, 2, 32] {
+                let server = spawn_0rtt_server_with_builder(
+                    Endpoint::builder(presets::Minimal).max_server_tls_sessions(capacity),
+                    info_span!("server", capacity),
+                )
+                .await?;
+                let client = Endpoint::bind(presets::Minimal).await?;
+                connect_client_0rtt_expect_err(&client, server.addr()).await?;
+
+                // Other peers evict the original sessions from the small cache,
+                // but the larger cache retains enough tickets for resumption.
+                for _ in 0..8 {
+                    let other = Endpoint::bind(presets::Minimal).await?;
+                    connect_client_0rtt_expect_err(&other, server.addr()).await?;
+                    other.close().await;
+                }
+                // Reconfiguring ALPNs must preserve the configured session store.
+                server.set_alpns(vec![TEST_ALPN.to_vec()]);
+                if capacity == 0 {
+                    // A disabled server cache issues no resumable tickets.
+                    connect_client_0rtt_expect_err(&client, server.addr()).await?;
+                } else {
+                    connect_client_0rtt_expect_ok(&client, server.addr(), capacity == 32).await?;
+                }
+                client.close().await;
+                server.close().await;
+            }
+            n0_error::Ok(())
+        })
+        .await
+        .anyerr()?
     }
 
     // We have this test, as this would've failed at some point.

@@ -79,7 +79,7 @@ use crate::{
         remote_map::PathSelector,
         transports::{RelayConnectionFailure, RelayConnectionState},
     },
-    tls::{self, DEFAULT_MAX_TLS_TICKETS, misc::RustlsTokenKey},
+    tls::{self, DEFAULT_MAX_SERVER_TLS_SESSIONS, DEFAULT_MAX_TLS_TICKETS, misc::RustlsTokenKey},
 };
 
 #[cfg(not(wasm_browser))]
@@ -145,6 +145,7 @@ pub struct Builder {
     dns_resolver: Option<DnsResolver>,
     transports: Vec<TransportConfig>,
     max_tls_tickets: usize,
+    max_server_tls_sessions: usize,
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
     portmapper_config: PortmapperConfig,
@@ -213,6 +214,7 @@ impl Builder {
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
+            max_server_tls_sessions: DEFAULT_MAX_SERVER_TLS_SESSIONS,
             transports,
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
@@ -247,7 +249,8 @@ impl Builder {
             crypto_provider.clone(),
         );
         let static_config = StaticConfig {
-            server_config: tls_config.make_server_config(self.keylog)?,
+            server_config: tls_config
+                .make_server_config(self.keylog, self.max_server_tls_sessions)?,
             client_config: tls_config.make_client_config(self.keylog)?,
             tls_config,
             transport_config: self.transport_config.clone(),
@@ -772,14 +775,29 @@ impl Builder {
         self
     }
 
-    /// Set the maximum number of TLS tickets to cache.
+    /// Set the maximum number of TLS tickets to cache for outgoing connections.
     ///
-    /// Set this to a larger value if you want to do 0rtt connections to a large
-    /// number of clients.
+    /// Set this to a larger value to resume connections to more remote endpoints.
+    /// For incoming connections, use [`Self::max_server_tls_sessions`].
     ///
     /// The default is 256, taking about 150 KiB in memory.
     pub fn max_tls_tickets(mut self, n: usize) -> Self {
         self.max_tls_tickets = n;
+        self
+    }
+
+    /// Set the maximum number of TLS sessions to cache for incoming connections.
+    ///
+    /// A larger cache allows more clients to resume connections, including with
+    /// 0-RTT, before their sessions are evicted. This counts session tickets, not
+    /// connections or peers: one handshake can create multiple cached sessions.
+    /// Evicted sessions require a full handshake on the next connection attempt.
+    ///
+    /// The default is 256. Set this to zero to disable incoming TLS session
+    /// resumption, including 0-RTT. This does not limit concurrent connections or
+    /// affect the outgoing ticket cache configured by [`Self::max_tls_tickets`].
+    pub fn max_server_tls_sessions(mut self, n: usize) -> Self {
+        self.max_server_tls_sessions = n;
         self
     }
 
