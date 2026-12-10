@@ -3,6 +3,28 @@
 All notable changes to iroh will be documented in this file.
 
 <!-- git-cliff: end of header -->
+## [1.7.0](https://github.com/n0-computer/iroh/compare/v1.6.0..1.7.0) - 2026-12-10
+
+### ⛰️  Features
+
+- *(iroh)* Enable post-quantum key exchange by default and add `tls-ring-ml-kem` feature. ([#4757](https://github.com/n0-computer/iroh/issues/4757)) - ([1d47e28](https://github.com/n0-computer/iroh/commit/1d47e2839b2bf5807067a71e6351b286e0fad3ef))
+- *(iroh-dns-server)* Prefer X25519MLKEM768 ([#4765](https://github.com/n0-computer/iroh/issues/4765)) - ([576bff1](https://github.com/n0-computer/iroh/commit/576bff115f6f3622c33499187c07b035b82a238d))
+- *(iroh-relay)* Don't warn for every packet dropped on a full send queue ([#4767](https://github.com/n0-computer/iroh/issues/4767)) - ([803dbc0](https://github.com/n0-computer/iroh/commit/803dbc044d9e03054bc552b784d15f64bcabc534))
+- *(iroh-relay)* Prefer the X25519MLKEM768 key exchange, prefer aws-lc-rs over ring when both are enabled ([#4760](https://github.com/n0-computer/iroh/issues/4760)) - ([004cee3](https://github.com/n0-computer/iroh/commit/004cee3d13217fe21a6fb002e193b5a5a711a555))
+
+### 🐛 Bug Fixes
+
+- *(iroh)* Make `Connection::handshake_completed()` fail if a 0-RTT handshake never completed ([#4742](https://github.com/n0-computer/iroh/issues/4742)) - ([3fbbfcf](https://github.com/n0-computer/iroh/commit/3fbbfcfad3c68cd58c933ade6624b0225aa9b58c))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update to noq 1.7.0 ([#4764](https://github.com/n0-computer/iroh/issues/4764)) - ([b7e015e](https://github.com/n0-computer/iroh/commit/b7e015e4809ae5a015048121607f611bd2403c87))
+
+### Deps
+
+- Fix minimal postcard version ([#4746](https://github.com/n0-computer/iroh/issues/4746)) - ([a1947ee](https://github.com/n0-computer/iroh/commit/a1947ee205ef9ba41233a14b01896a5a220a2cb3))
+
+
 ## [1.6.0](https://github.com/n0-computer/iroh/compare/v1.5.0..v1.6.0) - 2026-12-02
 
 ### ⛰️  Features

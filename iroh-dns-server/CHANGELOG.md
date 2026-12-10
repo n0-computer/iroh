@@ -3,6 +3,13 @@
 All notable changes to iroh-dns-server will be documented in this file.
 
 <!-- git-cliff: end of header -->
+## [1.7.0](https://github.com/n0-computer/iroh/compare/v1.6.0..1.7.0) - 2026-12-10
+
+### ⛰️  Features
+
+- *(iroh-dns-server)* Prefer X25519MLKEM768 ([#4765](https://github.com/n0-computer/iroh/issues/4765)) - ([576bff1](https://github.com/n0-computer/iroh/commit/576bff115f6f3622c33499187c07b035b82a238d))
+
+
 ## [1.6.0](https://github.com/n0-computer/iroh/compare/v1.5.0..v1.6.0) - 2026-12-02
 
 ### 🐛 Bug Fixes
