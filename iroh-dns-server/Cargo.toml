@@ -84,7 +84,10 @@ patchbay = "0.8"
 testdir = "0.10"
 
 [features]
-default = ["tls-ring-ml-kem"]
+# `ring` is still listed among the default features, because removing a default feature is a
+# breaking change. Keeping it in this list adds no code, since `ring` only enables `tls-ring`,
+# which `tls-ring-ml-kem` already enables.
+default = ["tls-ring-ml-kem", "ring"]
 # Use ring as the crypto backend.
 tls-ring = ["rustls/ring", "tokio-rustls/ring"]
 # Prefer the post-quantum hybrid key exchange X25519MLKEM768. Implies `tls-ring`.
