@@ -147,7 +147,7 @@ testdir = "0.10"
 cfg_aliases = { version = "0.2.2" }
 
 [features]
-default = ["metrics", "fast-apple-datapath", "portmapper", "tls-ring"]
+default = ["metrics", "fast-apple-datapath", "portmapper", "tls-ring-ml-kem"]
 portmapper = ["dep:portmapper"]
 metrics = ["iroh-metrics/metrics", "iroh-relay/metrics"]
 test-utils = ["iroh-relay/test-utils", "iroh-relay/server", "dep:axum", "dep:simple-dns"]
@@ -158,8 +158,11 @@ qlog = ["noq/qlog"]
 fast-apple-datapath = ["noq/fast-apple-datapath"]
 # Use ring as the crypto backend.
 tls-ring = ["noq/ring", "iroh-relay/tls-ring", "iroh-dns/tls-ring"]
+# prefer the post-quantum hybrid key exchange X25519MLKEM768, with ML-KEM implemented in
+# pure Rust. Implies `tls-ring`.
+tls-ring-ml-kem = ["tls-ring", "noq/ring-ml-kem"]
 # Use aws-lc-rs as the crypto backend, unless `ring` is also enabled.
-tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs"]
+tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs", "rustls/prefer-post-quantum"]
 # Unstable: Custom transport API (may change without notice)
 unstable-custom-transports = []
 # Unstable: API to access an endpoint's NetReport (may change without notice)

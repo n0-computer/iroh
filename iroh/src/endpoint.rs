@@ -797,6 +797,37 @@ impl Builder {
     /// need to be called.
     ///
     /// If none of these features are set, then calling this function in the builder is mandatory.
+    ///
+    /// # Example
+    ///
+    /// Restrict the TLS key exchange to only the post-quantum hybrid group X25519MLKEM768,
+    /// using `aws-lc-rs`:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "tls-aws-lc-rs")]
+    /// # {
+    /// # #[tokio::main]
+    /// # async fn main() -> n0_error::Result<()> {
+    /// use std::sync::Arc;
+    ///
+    /// use iroh::{Endpoint, endpoint::presets};
+    /// use rustls::crypto::{CryptoProvider, aws_lc_rs};
+    ///
+    /// let provider = CryptoProvider {
+    ///     kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+    ///     ..aws_lc_rs::default_provider()
+    /// };
+    /// let endpoint = Endpoint::builder(presets::N0)
+    ///     .crypto_provider(Arc::new(provider))
+    ///     .bind()
+    ///     .await?;
+    /// # Ok(()) }
+    /// # }
+    /// ```
+    ///
+    /// Every TLS connection of this endpoint then requires X25519MLKEM768: connections to
+    /// other endpoints, but also to relays and other HTTPS services. A handshake with a peer
+    /// that does not support the group fails.
     pub fn crypto_provider(mut self, crypto_provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
         self.crypto_provider = Some(crypto_provider);
         self
