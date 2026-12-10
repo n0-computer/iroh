@@ -517,9 +517,6 @@ where
                 datagrams,
             } => {
                 let packet_len = datagrams.contents.len();
-                // A full or closed recipient queue is normal backpressure from a slow
-                // recipient. It can happen for every packet a sender sends, so log it
-                // at debug level. `Clients::send_packet` counts the dropped packet.
                 if let Err(err @ ForwardPacketError { .. }) =
                     self.handle_frame_send_packet(dst_key, datagrams)
                 {

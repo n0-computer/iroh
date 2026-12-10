@@ -345,7 +345,6 @@ mod tests {
         Ok(())
     }
 
-    /// Packets for a recipient whose send queue is full are dropped and counted.
     #[tokio::test]
     #[traced_test]
     async fn test_full_queue_drops_are_counted() -> Result {
@@ -353,14 +352,12 @@ mod tests {
         let a_key = SecretKey::from_bytes(&rng.random()).public();
         let b_key = SecretKey::from_bytes(&rng.random()).public();
 
-        // Client a never reads, so its stream and then its send queue fill up.
         let (builder_a, _a_rw) = test_client_builder(a_key);
 
         let clients = Clients::default();
         let metrics = Arc::new(Metrics::default());
         clients.register(builder_a, metrics.clone());
 
-        // Far more data than the 1024-byte stream plus a 10-packet queue can hold.
         let data = [0u8; 200];
         let mut full = 0;
         for _ in 0..100 {
@@ -374,7 +371,7 @@ mod tests {
             }
         }
 
-        assert!(full > 0, "expected the send queue to fill up");
+        assert!(full > 0);
         assert_eq!(metrics.send_packets_dropped_queue.get(), full);
         assert_eq!(metrics.send_packets_dropped.get(), 0);
 

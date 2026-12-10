@@ -38,23 +38,15 @@ pub struct Metrics {
     /// [`RelayToClientDatagram`] or [`RelayToClientDatagramBatch`] frames dropped instead of being
     /// delivered to a client, because the recipient is not connected or writing to its stream failed.
     ///
-    /// Frames dropped because the recipient's send queue is full or closed are counted in
-    /// [`Self::send_packets_dropped_queue`] instead.
+    /// Note that frames dropped because the recipient's send queue is full or closed are not counted
+    /// here.
     ///
     /// [`RelayToClientDatagram`]: crate::protos::common::FrameType::RelayToClientDatagram
     /// [`RelayToClientDatagramBatch`]: crate::protos::common::FrameType::RelayToClientDatagramBatch
     #[metrics(help = "Number of 'send' packets dropped.")]
     pub send_packets_dropped: Counter,
-    /// [`RelayToClientDatagram`] or [`RelayToClientDatagramBatch`] frames dropped because the
-    /// recipient's send queue is full or closed.
-    ///
-    /// A full queue means the recipient reads slower than its peers send to it.
-    ///
-    /// [`RelayToClientDatagram`]: crate::protos::common::FrameType::RelayToClientDatagram
-    /// [`RelayToClientDatagramBatch`]: crate::protos::common::FrameType::RelayToClientDatagramBatch
-    #[metrics(
-        help = "Number of 'send' packets dropped because the recipient's queue was full or closed."
-    )]
+    /// Frames dropped because the recipient's send queue is full or closed.
+    #[metrics(help = "Number of 'send' packets dropped on a full or closed queue.")]
     pub send_packets_dropped_queue: Counter,
 
     /// Intended to count sent frames other than datagrams, but currently unused (never incremented).
