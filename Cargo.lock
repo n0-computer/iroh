@@ -2402,6 +2402,7 @@ dependencies = [
  "n0-future",
  "n0-mainline",
  "n0-tracing-test",
+ "noq-proto",
  "patchbay",
  "rand 0.10.4",
  "rand_chacha 0.10.0",

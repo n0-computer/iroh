@@ -698,6 +698,70 @@ mod tests {
         Ok(())
     }
 
+    /// Runs a TLS handshake with a test DNS server's self-signed HTTPS listener, using a client
+    /// with `provider`, and returns the negotiated key exchange group.
+    async fn https_key_exchange_group(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> n0_error::Result<rustls::NamedGroup> {
+        let dir = tempfile::tempdir()?;
+        let https_config = HttpsConfig {
+            port: 0,
+            bind_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            listen_backlog: None,
+            domains: vec!["localhost".to_string()],
+            cert_mode: crate::http::CertMode::SelfSigned,
+            letsencrypt_contact: None,
+            letsencrypt_prod: None,
+        };
+        let server =
+            Server::spawn_for_tests_with_options(dir.path(), None, None, Some(https_config))
+                .await?;
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(
+            self::tls::insecure_tls_config_with_provider(provider),
+        ));
+        let stream = TcpStream::connect(server.https_addr().expect("https is bound")).await?;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").anyerr()?;
+        let stream = connector.connect(server_name, stream).await?;
+        let group = stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+
+        server.shutdown().await?;
+        Ok(group.expect("a key exchange group was negotiated"))
+    }
+
+    /// A client with the server's own crypto provider negotiates the post-quantum hybrid key
+    /// exchange.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_https_key_exchange_post_quantum_hybrid() -> n0_error::Result {
+        let provider = Arc::unwrap_or_clone(super::tls::crypto_provider());
+        assert_eq!(
+            https_key_exchange_group(provider).await?,
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        Ok(())
+    }
+
+    /// A client that only offers X25519 can still connect.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_https_key_exchange_classical_client() -> n0_error::Result {
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+            ..rustls::crypto::ring::default_provider()
+        };
+        assert_eq!(
+            https_key_exchange_group(provider).await?,
+            rustls::NamedGroup::X25519
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn pkarr_put_body_releases_read_buffers() -> n0_error::Result {
         let metrics = Arc::new(Metrics::default());
@@ -807,13 +871,16 @@ mod tests {
         }
 
         pub(super) fn insecure_tls_config() -> ClientConfig {
-            let mut cfg = ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
+            insecure_tls_config_with_provider(default_provider())
+        }
+
+        /// Like [`insecure_tls_config`], but negotiates with `provider`'s algorithms.
+        pub(super) fn insecure_tls_config_with_provider(provider: CryptoProvider) -> ClientConfig {
+            let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth();
             cfg.dangerous()
                 .set_certificate_verifier(Arc::new(NoCertificateVerification::default()));
             cfg
