@@ -38,6 +38,7 @@ iroh-dns = { version = "1.6.0", path = "../iroh-dns" }
 lru = "0.19.0"
 n0-mainline = "0.8"
 n0-future = "0.3"
+noq-proto = { version = "1.7.0", default-features = false, optional = true }
 rcgen = "0.14"
 redb = "4.1.0"
 regex = "1.10.3"
@@ -83,13 +84,24 @@ patchbay = "0.8"
 testdir = "0.10"
 
 [features]
-default = ["ring"]
-ring = ["rustls/ring", "tokio-rustls/ring"]
+# `ring` is still listed among the default features, because removing a default feature is a
+# breaking change. Keeping it in this list adds no code, since `ring` only enables `tls-ring`,
+# which `tls-ring-ml-kem` already enables.
+default = ["tls-ring-ml-kem", "ring"]
+# Use ring as the crypto backend.
+tls-ring = ["rustls/ring", "tokio-rustls/ring"]
+# Prefer the post-quantum hybrid key exchange X25519MLKEM768. Implies `tls-ring`.
+tls-ring-ml-kem = ["tls-ring", "dep:noq-proto", "noq-proto/ring-ml-kem"]
+# Use aws-lc-rs as the crypto backend, even if ring is also enabled.
+# Prefers the post-quantum hybrid key exchange X25519MLKEM768.
+tls-aws-lc-rs = ["rustls/aws-lc-rs", "rustls/prefer-post-quantum", "tokio-rustls/aws-lc-rs"]
+# Alias for `tls-ring`, kept for compatibility.
+ring = ["tls-ring"]
 
 [[bin]]
 name = "iroh-dns-server"
 path = "src/main.rs"
-required-features = ["ring"]
+required-features = ["tls-ring"]
 
 [[bench]]
 name = "write"
@@ -97,7 +109,7 @@ harness = false
 
 [[example]]
 name = "publish"
-required-features = ["ring"]
+required-features = ["tls-ring"]
 
 [package.metadata.docs.rs]
 all-features = true
