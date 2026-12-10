@@ -520,7 +520,7 @@ where
                 if let Err(err @ ForwardPacketError { .. }) =
                     self.handle_frame_send_packet(dst_key, datagrams)
                 {
-                    warn!("failed to handle send packet frame: {err:#}");
+                    debug!("failed to handle send packet frame: {err:#}");
                 }
                 self.metrics.bytes_recv.inc_by(packet_len as u64);
             }
@@ -564,7 +564,7 @@ pub(crate) enum SendError {
 #[stack_error(derive, add_meta)]
 #[error("failed to forward packet: {reason:?}")]
 pub struct ForwardPacketError {
-    reason: SendError,
+    pub(crate) reason: SendError,
 }
 
 /// Tracks how many unique endpoints have been seen during the last day.

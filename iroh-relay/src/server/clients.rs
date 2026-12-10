@@ -220,6 +220,7 @@ impl Clients {
                     dst = %dst.fmt_short(),
                     "client too busy to receive packet, dropping packet"
                 );
+                metrics.send_packets_dropped_recipient_queue.inc();
                 Err(ForwardPacketError::new(SendError::Full))
             }
             Err(TrySendError::Closed(_)) => {
@@ -228,6 +229,7 @@ impl Clients {
                     "can no longer write to client, dropping message and pruning connection"
                 );
                 client.active.start_shutdown();
+                metrics.send_packets_dropped_recipient_queue.inc();
                 Err(ForwardPacketError::new(SendError::Closed))
             }
         }
@@ -340,6 +342,40 @@ mod tests {
         .std_context("timeout")?;
         clients.shutdown().await;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_full_queue_drops_are_counted() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let a_key = SecretKey::from_bytes(&rng.random()).public();
+        let b_key = SecretKey::from_bytes(&rng.random()).public();
+
+        let (builder_a, _a_rw) = test_client_builder(a_key);
+
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        clients.register(builder_a, metrics.clone());
+
+        let data = [0u8; 200];
+        let mut full = 0;
+        for _ in 0..100 {
+            match clients.send_packet(a_key, Datagrams::from(&data[..]), b_key, &metrics) {
+                Ok(()) => {}
+                Err(ForwardPacketError {
+                    reason: SendError::Full,
+                    ..
+                }) => full += 1,
+                Err(err) => panic!("unexpected error: {err:#}"),
+            }
+        }
+
+        assert!(full > 0);
+        assert_eq!(metrics.send_packets_dropped_recipient_queue.get(), full);
+        assert_eq!(metrics.send_packets_dropped.get(), 0);
+
+        clients.shutdown().await;
         Ok(())
     }
 
