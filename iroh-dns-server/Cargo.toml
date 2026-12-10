@@ -40,7 +40,7 @@ n0-mainline = "0.8"
 n0-future = "0.3"
 noq-proto = { version = "1.7.0", default-features = false, optional = true }
 rcgen = "0.14"
-redb = "4.1.0"
+redb = "5.0.1"
 regex = "1.10.3"
 rustls = { version = "0.23.46", default-features = false }
 serde = { version = "1", features = ["derive"] }
