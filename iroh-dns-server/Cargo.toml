@@ -79,7 +79,7 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 # patchbay netsim test dependencies (linux only)
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ctor = "1.0"
-patchbay = "0.7"
+patchbay = "0.8"
 testdir = "0.10"
 
 [features]
