@@ -247,7 +247,7 @@ name = "incoming-filter"
 required-features = []
 
 [[example]]
-name = "key-exchange"
+name = "hybrid-key-exchange-only"
 required-features = []
 
 [[example]]
