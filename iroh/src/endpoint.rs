@@ -145,7 +145,7 @@ pub struct Builder {
     dns_resolver: Option<DnsResolver>,
     transports: Vec<TransportConfig>,
     max_tls_tickets: usize,
-    max_server_tls_sessions: usize,
+    server_session_storage: Arc<dyn rustls::server::StoresServerSessions>,
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
     portmapper_config: PortmapperConfig,
@@ -214,7 +214,9 @@ impl Builder {
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
-            max_server_tls_sessions: DEFAULT_MAX_SERVER_TLS_SESSIONS,
+            server_session_storage: rustls::server::ServerSessionMemoryCache::new(
+                DEFAULT_MAX_SERVER_TLS_SESSIONS,
+            ),
             transports,
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
@@ -250,7 +252,7 @@ impl Builder {
         );
         let static_config = StaticConfig {
             server_config: tls_config
-                .make_server_config(self.keylog, self.max_server_tls_sessions)?,
+                .make_server_config(self.keylog, self.server_session_storage)?,
             client_config: tls_config.make_client_config(self.keylog)?,
             tls_config,
             transport_config: self.transport_config.clone(),
@@ -796,8 +798,32 @@ impl Builder {
     /// The default is 256. Set this to zero to disable incoming TLS session
     /// resumption, including 0-RTT. This does not limit concurrent connections or
     /// affect the outgoing ticket cache configured by [`Self::max_tls_tickets`].
-    pub fn max_server_tls_sessions(mut self, n: usize) -> Self {
-        self.max_server_tls_sessions = n;
+    ///
+    /// Replaces any store installed with [`Self::server_session_storage`].
+    pub fn max_server_tls_sessions(self, n: usize) -> Self {
+        self.server_session_storage(if n == 0 {
+            Arc::new(rustls::server::NoServerSessionStorage {})
+        } else {
+            rustls::server::ServerSessionMemoryCache::new(n)
+        })
+    }
+
+    /// Set the TLS session store used to resume incoming connections, including 0-RTT.
+    ///
+    /// Defaults to rustls's in-memory cache with capacity 256. This replaces any
+    /// store configured by [`Self::max_server_tls_sessions`]; the last setter wins.
+    /// The store is retained when the endpoint's ALPNs change. Outgoing session
+    /// tickets are configured separately by [`Self::max_tls_tickets`].
+    ///
+    /// Implementations must atomically consume sessions in
+    /// [`rustls::server::StoresServerSessions::take`], so a ticket cannot be reused
+    /// for multiple accepted 0-RTT handshakes. Use a separate store for each
+    /// endpoint identity. Methods are synchronous and should return promptly.
+    pub fn server_session_storage(
+        mut self,
+        storage: Arc<dyn rustls::server::StoresServerSessions>,
+    ) -> Self {
+        self.server_session_storage = storage;
         self
     }
 

@@ -1586,6 +1586,79 @@ mod tests {
         .anyerr()?
     }
 
+    #[tokio::test]
+    #[traced_test]
+    async fn test_0rtt_custom_server_session_storage() -> Result {
+        use rustls::server::StoresServerSessions;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug)]
+        struct Store {
+            inner: Arc<rustls::server::ServerSessionMemoryCache>,
+            puts: AtomicUsize,
+            takes: AtomicUsize,
+        }
+        impl StoresServerSessions for Store {
+            fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                self.inner.put(key, value)
+            }
+            fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+                self.takes.fetch_add(1, Ordering::SeqCst);
+                self.inner.take(key)
+            }
+            fn can_cache(&self) -> bool {
+                self.inner.can_cache()
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let store = Arc::new(Store {
+                inner: rustls::server::ServerSessionMemoryCache::new(32),
+                puts: AtomicUsize::new(0),
+                takes: AtomicUsize::new(0),
+            });
+            let server = spawn_0rtt_server_with_builder(
+                Endpoint::builder(presets::Minimal)
+                    .max_server_tls_sessions(0)
+                    .server_session_storage(store.clone()),
+                info_span!("custom-store-server"),
+            )
+            .await?;
+            let client = Endpoint::bind(presets::Minimal).await?;
+            connect_client_0rtt_expect_err(&client, server.addr()).await?;
+            assert!(store.puts.load(Ordering::SeqCst) > 0);
+            server.set_alpns(vec![TEST_ALPN.to_vec()]);
+            connect_client_0rtt_expect_ok(&client, server.addr(), true).await?;
+            assert!(store.takes.load(Ordering::SeqCst) > 0);
+            client.close().await;
+            server.close().await;
+
+            let puts = store.puts.load(Ordering::SeqCst);
+            let server = spawn_0rtt_server_with_builder(
+                Endpoint::builder(presets::Minimal)
+                    .server_session_storage(store.clone())
+                    .max_server_tls_sessions(0),
+                info_span!("disabled-store-server"),
+            )
+            .await?;
+            let client = Endpoint::bind(presets::Minimal).await?;
+            connect_client_0rtt_expect_err(&client, server.addr()).await?;
+            connect_client_0rtt_expect_err(&client, server.addr()).await?;
+            assert_eq!(store.puts.load(Ordering::SeqCst), puts);
+            client.close().await;
+            server.close().await;
+            n0_error::Ok(())
+        })
+        .await
+        .anyerr()?
+    }
+
     // We have this test, as this would've failed at some point.
     // This effectively tests that we correctly categorize the TLS session tickets we
     // receive into the respective "bucket" for the recipient.

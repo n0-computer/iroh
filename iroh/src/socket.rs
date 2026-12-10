@@ -2184,7 +2184,12 @@ mod tests {
         );
         let static_config = StaticConfig {
             server_config: tls_config
-                .make_server_config(false, tls::DEFAULT_MAX_SERVER_TLS_SESSIONS)
+                .make_server_config(
+                    false,
+                    rustls::server::ServerSessionMemoryCache::new(
+                        tls::DEFAULT_MAX_SERVER_TLS_SESSIONS,
+                    ),
+                )
                 .unwrap(),
             client_config: tls_config.make_client_config(false).unwrap(),
             tls_config,
@@ -2602,7 +2607,12 @@ mod tests {
         let keylog = true;
         let static_config = StaticConfig {
             server_config: tls_config
-                .make_server_config(keylog, tls::DEFAULT_MAX_SERVER_TLS_SESSIONS)
+                .make_server_config(
+                    keylog,
+                    rustls::server::ServerSessionMemoryCache::new(
+                        tls::DEFAULT_MAX_SERVER_TLS_SESSIONS,
+                    ),
+                )
                 .unwrap(),
             client_config: tls_config.make_client_config(keylog).unwrap(),
             tls_config,

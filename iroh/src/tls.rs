@@ -113,17 +113,13 @@ impl TlsConfig {
     pub(crate) fn make_server_config(
         &self,
         keylog: bool,
-        max_sessions: usize,
+        session_storage: Arc<dyn rustls::server::StoresServerSessions>,
     ) -> Result<QuicServerConfig, TlsConfigError> {
         let mut crypto = rustls::ServerConfig::builder_with_provider(self.crypto_provider.clone())
             .with_protocol_versions(verifier::PROTOCOL_VERSIONS)?
             .with_client_cert_verifier(self.client_verifier.clone())
             .with_cert_resolver(self.cert_resolver.clone());
-        crypto.session_storage = if max_sessions == 0 {
-            Arc::new(rustls::server::NoServerSessionStorage {})
-        } else {
-            rustls::server::ServerSessionMemoryCache::new(max_sessions)
-        };
+        crypto.session_storage = session_storage;
         if keylog {
             warn!("enabling SSLKEYLOGFILE for TLS pre-master keys");
             crypto.key_log = Arc::new(rustls::KeyLogFile::new());
