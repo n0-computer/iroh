@@ -220,7 +220,7 @@ impl Clients {
                     dst = %dst.fmt_short(),
                     "client too busy to receive packet, dropping packet"
                 );
-                metrics.send_packets_dropped_queue.inc();
+                metrics.send_packets_dropped_recipient_queue.inc();
                 Err(ForwardPacketError::new(SendError::Full))
             }
             Err(TrySendError::Closed(_)) => {
@@ -229,7 +229,7 @@ impl Clients {
                     "can no longer write to client, dropping message and pruning connection"
                 );
                 client.active.start_shutdown();
-                metrics.send_packets_dropped_queue.inc();
+                metrics.send_packets_dropped_recipient_queue.inc();
                 Err(ForwardPacketError::new(SendError::Closed))
             }
         }
@@ -372,7 +372,7 @@ mod tests {
         }
 
         assert!(full > 0);
-        assert_eq!(metrics.send_packets_dropped_queue.get(), full);
+        assert_eq!(metrics.send_packets_dropped_recipient_queue.get(), full);
         assert_eq!(metrics.send_packets_dropped.get(), 0);
 
         clients.shutdown().await;
