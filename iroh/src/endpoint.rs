@@ -11,7 +11,7 @@
 //!
 //! [module docs]: crate
 
-use std::{collections::BTreeSet, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{collections::BTreeSet, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 #[cfg(not(wasm_browser))]
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -147,6 +147,7 @@ pub struct Builder {
     max_tls_tickets: usize,
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
+    relayed_upgrade_interval: Duration,
     portmapper_config: PortmapperConfig,
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -216,6 +217,7 @@ impl Builder {
             transports,
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            relayed_upgrade_interval: socket::remote_map::UPGRADE_INTERVAL,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             crypto_provider: None,
@@ -283,6 +285,7 @@ impl Builder {
             metrics,
             hooks: self.hooks,
             path_selector: self.path_selector,
+            relayed_upgrade_interval: self.relayed_upgrade_interval,
             portmapper_config: self.portmapper_config,
             net_report_config: self.net_report_config,
             static_config,
@@ -909,6 +912,16 @@ impl Builder {
     #[cfg(feature = "unstable-custom-transports")]
     pub fn path_selector(mut self, selector: Arc<dyn PathSelector>) -> Self {
         self.path_selector = selector;
+        self
+    }
+
+    /// Sets how soon a remote reachable only through a relay is tried for a direct path again.
+    ///
+    /// While no direct path to a remote exists, holepunching is retried after this interval,
+    /// doubling up to the regular upgrade interval (60 s, the default), and starting over at
+    /// this interval after a network change.
+    pub fn relayed_upgrade_interval(mut self, interval: Duration) -> Self {
+        self.relayed_upgrade_interval = interval.min(socket::remote_map::UPGRADE_INTERVAL);
         self
     }
 }

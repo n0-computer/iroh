@@ -63,7 +63,7 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 /// How often we try to upgrade to a better path.
 ///
 /// Even if we have some non-relay route that works.
-const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The time after which an idle [`RemoteStateActor`] stops.
 ///
@@ -172,6 +172,10 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+    /// The first retry interval while only relay paths exist.
+    relayed_upgrade_interval: Duration,
+    /// The current retry interval while only relay paths exist.
+    relayed_wait: Duration,
 }
 
 impl RemoteStateActor {
@@ -183,6 +187,7 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        relayed_upgrade_interval: Duration,
     ) -> Self {
         Self {
             connections: FxHashMap::default(),
@@ -203,6 +208,8 @@ impl RemoteStateActor {
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
+                relayed_upgrade_interval,
+                relayed_wait: relayed_upgrade_interval,
             },
         }
     }
@@ -248,7 +255,7 @@ impl RemoteStateActor {
         let idle_timeout = time::sleep(ACTOR_MAX_IDLE_TIMEOUT);
         n0_future::pin!(idle_timeout);
 
-        let check_connections = time::interval(UPGRADE_INTERVAL);
+        let check_connections = time::sleep(self.state.relayed_wait);
         n0_future::pin!(check_connections);
 
         loop {
@@ -317,8 +324,10 @@ impl RemoteStateActor {
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
                 }
-                _ = check_connections.tick() => {
+                _ = &mut check_connections => {
                     self.check_connections();
+                    let wait = self.next_check();
+                    check_connections.as_mut().reset(Instant::now() + wait);
                 }
                 _ = &mut idle_timeout => {
                     if self.is_idle(&inbox) {
@@ -453,6 +462,7 @@ impl RemoteStateActor {
 
     /// Handles [`RemoteStateMessage::NetworkChange`].
     fn handle_msg_network_change(&mut self, is_major: bool) {
+        self.state.relayed_wait = self.state.relayed_upgrade_interval;
         // Ping all the paths so loss-detection starts ASAP.
         for conn in self.connections.values() {
             if let Some(noq_conn) = conn.handle.upgrade() {
@@ -753,6 +763,17 @@ impl RemoteStateActor {
     /// Handles regularly checking if any paths need hole punching currently
     ///
     /// Currently we need to have 1 IP path, with a good enough latency.
+    fn next_check(&mut self) -> Duration {
+        let direct = self.connections.values().any(|conn| conn.paths.values().any(|addr| addr.is_ip()));
+        if direct {
+            self.state.relayed_wait = self.state.relayed_upgrade_interval;
+            return UPGRADE_INTERVAL;
+        }
+        let wait = self.state.relayed_wait;
+        self.state.relayed_wait = (wait * 2).min(UPGRADE_INTERVAL);
+        wait
+    }
+
     fn check_connections(&mut self) {
         let mut is_goodenough = true;
         for conn_state in self.connections.values() {

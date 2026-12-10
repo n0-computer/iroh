@@ -5,6 +5,7 @@ use std::{
     net::SocketAddr,
     sync::Arc,
     task::{Context, Poll, Waker, ready},
+    time::Duration,
 };
 
 use iroh_base::{CustomAddr, EndpointAddr, EndpointId, RelayUrl};
@@ -44,6 +45,7 @@ use crate::{
 };
 
 mod remote_state;
+pub(crate) use remote_state::UPGRADE_INTERVAL;
 
 // TODO: use this
 // /// Number of endpoints that are inactive for which we keep info about. This limit is enforced
@@ -195,6 +197,7 @@ struct Tasks {
     poll_cleanup_waker: Option<Waker>,
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
     path_selector: Arc<dyn PathSelector>,
+    relayed_upgrade_interval: Duration,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
@@ -207,6 +210,7 @@ impl RemoteMap {
         address_lookup: address_lookup::AddressLookupServices,
         shutdown_token: CancellationToken,
         path_selector: Arc<dyn PathSelector>,
+        relayed_upgrade_interval: Duration,
         span: Span,
     ) -> Self {
         Self {
@@ -220,6 +224,7 @@ impl RemoteMap {
                 tasks: Default::default(),
                 poll_cleanup_waker: None,
                 path_selector,
+                relayed_upgrade_interval,
                 span,
             },
         }
@@ -382,6 +387,7 @@ impl Tasks {
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
+            self.relayed_upgrade_interval,
         )
         .start(
             initial_msgs,

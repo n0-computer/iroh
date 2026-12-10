@@ -191,6 +191,7 @@ pub(crate) struct Options {
     pub(crate) metrics: EndpointMetrics,
     pub(crate) hooks: EndpointHooksList,
     pub(crate) path_selector: Arc<dyn PathSelector>,
+    pub(crate) relayed_upgrade_interval: Duration,
     pub(crate) portmapper_config: portmapper::PortmapperConfig,
     pub(crate) net_report_config: crate::net_report::NetReportConfig,
 
@@ -889,6 +890,7 @@ impl EndpointInner {
             metrics,
             hooks,
             path_selector,
+            relayed_upgrade_interval,
             portmapper_config,
             net_report_config,
             static_config,
@@ -983,6 +985,7 @@ impl EndpointInner {
                 address_lookup.clone(),
                 shutdown_token.child_token(),
                 path_selector,
+                relayed_upgrade_interval,
                 span.clone(),
             )
         };
@@ -2209,6 +2212,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            relayed_upgrade_interval: remote_map::UPGRADE_INTERVAL,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2626,6 +2630,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            relayed_upgrade_interval: remote_map::UPGRADE_INTERVAL,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
