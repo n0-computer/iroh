@@ -161,7 +161,7 @@ tls-ring = ["noq/ring", "iroh-relay/tls-ring", "iroh-dns/tls-ring"]
 # prefer the post-quantum hybrid key exchange X25519MLKEM768, with ML-KEM implemented in
 # pure Rust. Implies `tls-ring`.
 tls-ring-ml-kem = ["tls-ring", "noq/ring-ml-kem", "iroh-relay/tls-ring-ml-kem"]
-# Use aws-lc-rs as the crypto backend, also if `ring` is enabled.
+# Use aws-lc-rs as the crypto backend, even if `ring` is also enabled.
 tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs", "rustls/prefer-post-quantum"]
 # Unstable: Custom transport API (may change without notice)
 unstable-custom-transports = []
