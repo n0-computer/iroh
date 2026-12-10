@@ -2273,7 +2273,7 @@ dependencies = [
  "noq-udp",
  "papaya",
  "parse-size",
- "patchbay 0.8.0",
+ "patchbay",
  "pin-project",
  "portable-atomic",
  "portmapper",
@@ -2399,7 +2399,7 @@ dependencies = [
  "n0-future",
  "n0-mainline",
  "n0-tracing-test",
- "patchbay 0.7.1",
+ "patchbay",
  "rand 0.10.4",
  "rand_chacha 0.10.0",
  "rcgen",
@@ -3086,30 +3086,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nix"
-version = "0.30.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3443,32 +3419,6 @@ name = "parse-size"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "487f2ccd1e17ce8c1bfab3a65c89525af41cfad4c8659021a1e9a2aacd73b89b"
-
-[[package]]
-name = "patchbay"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ac574c097a6fe6ee8e9e919b57f638c87d1f793124ec2f6e50bdf5fabce5b1f"
-dependencies = [
- "anyhow",
- "derive_more",
- "futures",
- "hickory-proto",
- "ipnet",
- "libc",
- "nix 0.31.4",
- "rtnetlink",
- "serde",
- "serde_json",
- "strum",
- "time",
- "tokio",
- "tokio-util",
- "toml",
- "tracing",
- "tracing-core",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "patchbay"
@@ -4074,24 +4024,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rtnetlink"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90f60a3ee149005c5819e03e3d73ba4a470bc18b52b0c8422cfe1bea2cae63c6"
-dependencies = [
- "futures-channel",
- "futures-util",
- "log",
- "netlink-packet-core",
- "netlink-packet-route",
- "netlink-proto",
- "netlink-sys",
- "nix 0.30.1",
- "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -4818,7 +4750,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
