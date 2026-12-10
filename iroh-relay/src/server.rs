@@ -68,7 +68,7 @@ pub mod http_server;
 mod metrics;
 pub(crate) mod resolver;
 pub mod streams;
-#[cfg(feature = "test-utils")]
+#[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 
 pub use self::{
@@ -1814,6 +1814,62 @@ mod tests {
             .context("relay connect")?;
 
         server.shutdown().await.context("relay server shutdown")?;
+        Ok(())
+    }
+
+    /// Runs a TLS handshake with a test relay's HTTPS listener, using a client with
+    /// `provider`, and returns the negotiated key exchange group.
+    async fn https_key_exchange_group(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> Result<rustls::NamedGroup> {
+        let server = Server::spawn(super::testing::server_config()).await?;
+        let addr = server.https_addr().context("no https listener")?;
+
+        let client_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(Arc::new(provider))
+            .anyerr()?;
+        let tcp = tokio::net::TcpStream::connect(addr).await.anyerr()?;
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(client_config))
+            .connect("localhost".try_into().anyerr()?, tcp)
+            .await
+            .anyerr()?;
+        let group = stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+
+        server.shutdown().await.context("relay server shutdown")?;
+        group.context("no key exchange group")
+    }
+
+    /// A client with iroh-relay's default provider negotiates the post-quantum hybrid key
+    /// exchange with a relay server.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_https_key_exchange_post_quantum_hybrid() -> Result {
+        let provider = Arc::unwrap_or_clone(default_provider());
+        assert_eq!(
+            https_key_exchange_group(provider).await?,
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        Ok(())
+    }
+
+    /// A client that only offers X25519 can still connect to a relay server.
+    #[cfg(feature = "tls-ring")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_https_key_exchange_classical_client() -> Result {
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+            ..rustls::crypto::ring::default_provider()
+        };
+        assert_eq!(
+            https_key_exchange_group(provider).await?,
+            rustls::NamedGroup::X25519
+        );
         Ok(())
     }
 }
