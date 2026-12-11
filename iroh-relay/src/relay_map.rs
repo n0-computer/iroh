@@ -269,6 +269,27 @@ impl RelayConfig {
     }
 }
 
+impl RelayConfig {
+    /// Returns whether QUIC address discovery for this relay runs against another host.
+    ///
+    /// A borrowed QAD probe says nothing about whether the relay itself is up, so iroh counts
+    /// its latency only while the relay also answers HTTPS probes, when those are enabled.
+    pub fn borrows_qad(&self) -> bool {
+        self.quic.as_ref().is_some_and(|quic| quic.host.is_some())
+    }
+
+    /// Returns the host to run QUIC address discovery against, or `None` when it is off.
+    ///
+    /// This is [`RelayQuicConfig::host`] when set, otherwise the host of [`RelayConfig::url`].
+    pub fn qad_host(&self) -> Option<url::Host<&str>> {
+        let quic = self.quic.as_ref()?;
+        match &quic.host {
+            Some(host) => Some(host.host()),
+            None => self.url.host(),
+        }
+    }
+}
+
 impl From<RelayUrl> for RelayConfig {
     fn from(value: RelayUrl) -> Self {
         Self {
@@ -287,25 +308,102 @@ fn quic_config() -> Option<RelayQuicConfig> {
 /// server to do QUIC address discovery.
 ///
 /// Defaults to using [`DEFAULT_RELAY_QUIC_PORT`].
+///
+/// By default the QUIC endpoint is on the relay's own host. Set [`RelayQuicConfig::host`]
+/// to borrow another server's QUIC endpoint instead, for a relay that cannot serve QUIC
+/// itself (for example one behind an HTTP-only proxy). Address discovery and the latency
+/// used to choose the home relay then come from that host, while relaying still goes to
+/// [`RelayConfig::url`].
 #[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct RelayQuicConfig {
     /// The port on which the connection should be bound to.
     pub port: u16,
+    /// The host serving QUIC address discovery, when it is not the relay's own host.
+    ///
+    /// The host is also the TLS server name, so it must match that server's certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<QadHost>,
 }
 
 impl RelayQuicConfig {
     /// Creates a new QUIC address discovery configuration with the given port.
     pub fn new(port: u16) -> Self {
-        Self { port }
+        Self { port, host: None }
+    }
+
+    /// Runs QUIC address discovery against `host` instead of the relay's own host.
+    pub fn with_host(mut self, host: QadHost) -> Self {
+        self.host = Some(host);
+        self
     }
 }
 
 impl Default for RelayQuicConfig {
     fn default() -> Self {
-        Self {
-            port: DEFAULT_RELAY_QUIC_PORT,
+        Self::new(DEFAULT_RELAY_QUIC_PORT)
+    }
+}
+
+/// A host serving QUIC address discovery for a relay: a domain name or an IP address.
+///
+/// Parsed once from a string such as `use1-1.relay.n0.iroh-canary.iroh.link`, `192.0.2.10`
+/// or `[2001:db8::10]`, and serialized back the same way.
+#[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Ord, Hash)]
+pub struct QadHost(url::Host<String>);
+
+/// Error parsing a [`QadHost`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QadHostParseError(url::ParseError);
+
+impl fmt::Display for QadHostParseError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "invalid QUIC address discovery host: {}", self.0)
+    }
+}
+
+impl std::error::Error for QadHostParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl QadHost {
+    /// Returns the parsed host.
+    pub fn host(&self) -> url::Host<&str> {
+        match &self.0 {
+            url::Host::Domain(name) => url::Host::Domain(name.as_str()),
+            url::Host::Ipv4(ip) => url::Host::Ipv4(*ip),
+            url::Host::Ipv6(ip) => url::Host::Ipv6(*ip),
         }
+    }
+}
+
+impl std::str::FromStr for QadHost {
+    type Err = QadHostParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        url::Host::parse(s).map(Self).map_err(QadHostParseError)
+    }
+}
+
+impl fmt::Display for QadHost {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // brackets around IPv6 keep the output parseable by `FromStr`
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for QadHost {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for QadHost {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -320,6 +418,36 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+
+    #[test]
+    fn qad_host_round_trips_and_overrides_url_host() {
+        let json =
+            r#"{"url":"https://relay.example.test/","quic":{"port":7842,"host":"[2001:db8::10]"}}"#;
+        let relay: RelayConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            relay.qad_host(),
+            Some(url::Host::Ipv6("2001:db8::10".parse().unwrap()))
+        );
+        assert_eq!(serde_json::to_string(&relay).unwrap(), json);
+
+        // without a host, QAD runs against the relay's own host
+        let own: RelayConfig =
+            serde_json::from_str(r#"{"url":"https://relay.example.test","quic":{"port":7842}}"#)
+                .unwrap();
+        assert_eq!(
+            own.qad_host(),
+            Some(url::Host::Domain("relay.example.test"))
+        );
+
+        // QAD off means no host, even with a URL host
+        let off = RelayConfig::new(own.url.clone(), None);
+        assert_eq!(off.qad_host(), None);
+
+        let bad = serde_json::from_str::<RelayConfig>(
+            r#"{"url":"https://relay.example.test","quic":{"port":7842,"host":"bad host"}}"#,
+        );
+        assert!(bad.is_err(), "{bad:?}");
+    }
 
     #[test]
     fn relay_map_extend() {
