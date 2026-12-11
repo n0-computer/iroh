@@ -13,7 +13,7 @@ use netwatch::{UdpSender, UdpSocket};
 use pin_project::pin_project;
 use tracing::{debug, info, trace};
 
-use super::{RecvInfo, Transmit};
+use super::{RecvInfo, Transmit, canonical_socket_addr};
 use crate::metrics::{EndpointMetrics, SocketMetrics};
 
 #[derive(Debug)]
@@ -220,9 +220,7 @@ impl IpTransport {
                     }
                     // The transport addresses are internal to iroh and we always want those
                     // to remain the canonical address.
-                    *recv_info = RecvInfo::from_addr(
-                        SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port()).into(),
-                    );
+                    *recv_info = RecvInfo::from_addr(meta.addr.into());
                 }
                 Poll::Ready(Ok(n))
             }
@@ -307,16 +305,6 @@ impl IpSender {
         self.config.is_valid_default_addr(src, *dst)
     }
 
-    /// Creates a canonical socket address.
-    ///
-    /// We may be asked to send IPv4-mapped IPv6 addresses.  But our sockets are configured
-    /// to only send their actual family.  So we need to map those back to the canonical
-    /// addresses.
-    #[inline]
-    fn canonical_addr(addr: SocketAddr) -> SocketAddr {
-        SocketAddr::new(addr.ip().to_canonical(), addr.port())
-    }
-
     pub(super) fn poll_send(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context,
@@ -327,7 +315,7 @@ impl IpSender {
         let total_bytes = transmit.contents.len() as u64;
         let res = Pin::new(&mut self.sender).poll_send(
             &noq_udp::Transmit {
-                destination: Self::canonical_addr(dst),
+                destination: canonical_socket_addr(dst),
                 ecn: transmit.ecn,
                 contents: transmit.contents,
                 segment_size: transmit.segment_size,
