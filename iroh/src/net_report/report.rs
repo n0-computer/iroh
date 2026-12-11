@@ -202,6 +202,42 @@ impl RelayLatencies {
         self.https.is_empty()
     }
 
+    /// Returns whether `url` has a QAD latency but no HTTPS latency.
+    #[cfg(not(wasm_browser))]
+    pub(super) fn has_qad_without_https(&self, url: &RelayUrl) -> bool {
+        (self.ipv4.contains_key(url) || self.ipv6.contains_key(url))
+            && !self.https.contains_key(url)
+    }
+
+    /// Drops the QAD latencies of the given relays unless they also have an HTTPS latency.
+    ///
+    /// For a relay that borrows its QAD host, only the HTTPS probe shows the relay itself is up.
+    #[cfg(not(wasm_browser))]
+    pub(super) fn drop_unconfirmed_qad<'a>(
+        &mut self,
+        borrowing: impl IntoIterator<Item = &'a RelayUrl>,
+    ) {
+        for url in borrowing {
+            if !self.https.contains_key(url) {
+                self.ipv4.remove(url);
+                self.ipv6.remove(url);
+            }
+        }
+    }
+
+    /// Drops the HTTPS latencies of the given relays unless they also have a QAD latency.
+    #[cfg(not(wasm_browser))]
+    pub(super) fn drop_https_without_qad<'a>(
+        &mut self,
+        relays: impl IntoIterator<Item = &'a RelayUrl>,
+    ) {
+        for url in relays {
+            if !self.ipv4.contains_key(url) && !self.ipv6.contains_key(url) {
+                self.https.remove(url);
+            }
+        }
+    }
+
     /// Returns the lowest latency across records.
     pub(super) fn get(&self, url: &RelayUrl) -> Option<Duration> {
         let mut list = Vec::with_capacity(3);

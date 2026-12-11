@@ -336,6 +336,14 @@ impl Client {
         };
 
         let mut report = Report::default();
+        // mirrors `ProbePlan::with_last_report`: an incremental plan probes HTTPS only to confirm
+        // relays that borrow their QAD host
+        #[cfg(not(wasm_browser))]
+        let incremental_plan = self
+            .reports
+            .last
+            .as_ref()
+            .is_some_and(|last| !last.relay_latency.is_empty());
 
         // Start the reportgen client to start any needed probes
         let (actor, mut probe_rx) = reportgen::Client::new(
@@ -427,6 +435,18 @@ impl Client {
                         }
                     }
                 }
+            }
+        }
+        #[cfg(not(wasm_browser))]
+        {
+            let borrowing = self.borrowing_relays();
+            report.relay_latency.drop_unconfirmed_qad(borrowing.iter());
+            if incremental_plan {
+                // without a QAD latency (UDP blocked), a confirmation alone must not rank the
+                // relay against others that this report did not probe
+                report
+                    .relay_latency
+                    .drop_https_without_qad(borrowing.iter());
             }
         }
         self.add_report_history_and_set_preferred_relay(&mut report);
@@ -657,6 +677,23 @@ impl Client {
         reports
     }
 
+    /// Returns the relays that run QAD against a borrowed host and can be confirmed by HTTPS.
+    ///
+    /// With HTTPS probes off nothing can confirm such a relay, so its borrowed QAD latency
+    /// counts on its own rather than leaving the endpoint without a home relay.
+    #[cfg(not(wasm_browser))]
+    fn borrowing_relays(&self) -> Vec<RelayUrl> {
+        if !self.probes.contains(&Probe::Https) {
+            return Vec::new();
+        }
+        self.relay_map
+            .relays::<Vec<_>>()
+            .into_iter()
+            .filter(|relay| relay.borrows_qad())
+            .map(|relay| relay.url.clone())
+            .collect()
+    }
+
     /// Check if we have enough information to consider the current report "good enough".
     fn have_enough_reports(
         &self,
@@ -669,6 +706,17 @@ impl Client {
         let mut num_ipv4 = 0;
         #[cfg_attr(wasm_browser, allow(unused_mut))]
         let mut num_ipv6 = 0;
+        // a borrowed QAD latency is usable only once the relay's own HTTPS probe answered,
+        // so keep waiting for it; a relay that never answers ends the report at the probe timeout
+        #[cfg(not(wasm_browser))]
+        if self
+            .borrowing_relays()
+            .iter()
+            .any(|url| report.relay_latency.has_qad_without_https(url))
+        {
+            return false;
+        }
+
         let mut num_https = 0;
         for (typ, _, _) in report.relay_latency.iter() {
             match typ {
@@ -957,7 +1005,7 @@ async fn run_probe_v6(
 #[cfg(not(wasm_browser))]
 fn relay_tls_server_name(relay: &RelayConfig) -> Option<std::borrow::Cow<'_, str>> {
     // host_str() includes brackets around IPv6 literals.
-    match relay.url.host()? {
+    match relay.qad_host()? {
         url::Host::Domain(name) => Some(name.into()),
         url::Host::Ipv4(ip) => Some(ip.to_string().into()),
         url::Host::Ipv6(ip) => Some(ip.to_string().into()),
@@ -1023,6 +1071,19 @@ mod tests {
             let relay = RelayConfig::from(url.parse::<RelayUrl>().unwrap());
             assert_eq!(relay_tls_server_name(&relay).as_deref(), Some(expected));
         }
+
+        // a borrowed QAD host is also the name its certificate is checked against
+        let borrowed = RelayConfig::new(
+            "https://relay.example.test".parse().unwrap(),
+            Some(
+                iroh_relay::RelayQuicConfig::default()
+                    .with_host("qad.example.test".parse().unwrap()),
+            ),
+        );
+        assert_eq!(
+            relay_tls_server_name(&borrowed).as_deref(),
+            Some("qad.example.test")
+        );
     }
 
     #[tokio::test]
@@ -1165,6 +1226,260 @@ mod tests {
         ep.wait_idle().await;
         server.shutdown().await?;
 
+        Ok(())
+    }
+
+    /// Builds a net report client whose QUIC endpoint is bound to IPv4 loopback.
+    ///
+    /// Without `qad` the client runs no QAD probes, as on a network that blocks UDP.
+    fn borrowed_qad_client(
+        relay_map: RelayMap,
+        qad: bool,
+        config: NetReportConfig,
+    ) -> Result<(Client, noq::Endpoint, std::net::SocketAddrV4)> {
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let SocketAddr::V4(local_v4) = ep.local_addr().anyerr()? else {
+            panic!("bound to IPv4");
+        };
+        let quic_addr_disc = QuicConfig {
+            ep: ep.clone(),
+            client_config: iroh_relay::tls::make_dangerous_client_config(),
+            ipv4: true,
+            ipv6: false,
+        };
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let opts = Options::new(tls_config)
+            .quic_config(qad.then_some(quic_addr_disc))
+            .net_report_config(config);
+        let client = Client::new(DnsResolver::new(), relay_map, opts, Default::default());
+        Ok((client, ep, local_v4))
+    }
+
+    /// Returns a relay entry for `url` that runs QAD against `qad_relay`'s QUIC endpoint.
+    fn borrowing(url: RelayUrl, qad_relay: &RelayConfig) -> Result<RelayConfig> {
+        use iroh_relay::{QadHost, RelayQuicConfig};
+
+        let qad_port = qad_relay.quic.as_ref().expect("test relay runs QAD").port;
+        let qad_host: QadHost = qad_relay
+            .url
+            .host_str()
+            .expect("test relay has a host")
+            .parse()
+            .anyerr()?;
+        Ok(RelayConfig::new(
+            url,
+            Some(RelayQuicConfig::new(qad_port).with_host(qad_host)),
+        ))
+    }
+
+    /// A relay that cannot serve QAD itself borrows another server's QAD host. While it is up
+    /// it stays the home relay through incremental reports, which rank only relays with a QAD
+    /// latency, and the reports carry the public address. Once it goes down, home moves to a
+    /// relay that answers.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn borrowed_qad_host_keeps_relay_home_while_it_answers() -> Result<()> {
+        use iroh_relay::server;
+
+        let (qad_server, qad_relay) = test_utils::relay().await;
+        let mut http_only_config = server::testing::server_config();
+        http_only_config.quic = None;
+        let http_only = server::Server::spawn(http_only_config)
+            .await
+            .expect("should serve relay");
+        let home_url = http_only.https_url().expect("serves https");
+        let home = borrowing(home_url.clone(), &qad_relay)?;
+        // the QAD host's own relay stays in the map for dialing only
+        let backup_url = qad_relay.url.clone();
+        let dial_only = RelayConfig::new(backup_url.clone(), None);
+        let (mut client, ep, local_v4) = borrowed_qad_client(
+            RelayMap::from_iter([home, dial_only]),
+            true,
+            Default::default(),
+        )?;
+        let if_state = IfStateDetails::fake();
+
+        // round 0 is a full report, where the dial-only relay's HTTPS latency may win; later
+        // rounds within five minutes are incremental and rank only QAD latencies
+        for round in 0..4 {
+            let cancel = CancellationToken::new();
+            let r = client
+                .get_report(if_state.clone(), false, cancel.child_token())
+                .await;
+            cancel.cancel();
+
+            assert_eq!(r.global_v4, Some(local_v4), "round {round}: public address");
+            if round == 0 {
+                continue;
+            }
+            assert_eq!(
+                r.preferred_relay.as_ref(),
+                Some(&home_url),
+                "round {round}: home relay, latencies {:?}",
+                r.relay_latency
+            );
+        }
+
+        http_only.shutdown().await?;
+
+        // the down relay keeps its borrowed QAD latency only until its HTTPS probe fails; with
+        // no relay left in that report, the next one probes every relay over HTTPS
+        let mut moved = false;
+        for round in 4..8 {
+            let cancel = CancellationToken::new();
+            let r = client
+                .get_report(if_state.clone(), false, cancel.child_token())
+                .await;
+            cancel.cancel();
+
+            assert_eq!(r.global_v4, Some(local_v4), "round {round}: public address");
+            assert_ne!(
+                r.preferred_relay.as_ref(),
+                Some(&home_url),
+                "round {round}: down relay stayed home, latencies {:?}",
+                r.relay_latency
+            );
+            if r.preferred_relay.as_ref() == Some(&backup_url) {
+                moved = true;
+                break;
+            }
+        }
+        assert!(moved, "home never moved to the relay that answers");
+
+        drop(client);
+        ep.wait_idle().await;
+        qad_server.shutdown().await?;
+        Ok(())
+    }
+
+    /// A relay whose own URL never answers is never home, even though its borrowed QAD host
+    /// answers and gives the endpoint its public address.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn borrowed_qad_host_without_relay_finds_address_only() -> Result<()> {
+        let (server, qad_relay) = test_utils::relay().await;
+        // the name cannot resolve, so the public address can only come from the borrowed host
+        let unreachable_url: RelayUrl = "https://http-only-relay.invalid".parse().anyerr()?;
+        let unreachable = borrowing(unreachable_url.clone(), &qad_relay)?;
+        let dial_only = RelayConfig::new(qad_relay.url.clone(), None);
+        let (mut client, ep, local_v4) = borrowed_qad_client(
+            RelayMap::from_iter([unreachable, dial_only]),
+            true,
+            Default::default(),
+        )?;
+        let if_state = IfStateDetails::fake();
+
+        for round in 0..3 {
+            let cancel = CancellationToken::new();
+            let r = client
+                .get_report(if_state.clone(), false, cancel.child_token())
+                .await;
+            cancel.cancel();
+
+            assert_eq!(r.global_v4, Some(local_v4), "round {round}: public address");
+            assert_eq!(
+                r.relay_latency.get(&unreachable_url),
+                None,
+                "round {round}: unconfirmed borrowed latency was kept"
+            );
+            assert_ne!(
+                r.preferred_relay.as_ref(),
+                Some(&unreachable_url),
+                "round {round}"
+            );
+        }
+
+        drop(client);
+        ep.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// With HTTPS probes off nothing can confirm a relay that borrows its QAD host, so its
+    /// borrowed latency counts on its own and it still becomes home.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn borrowed_qad_host_without_https_probes_still_finds_home() -> Result<()> {
+        let (server, qad_relay) = test_utils::relay().await;
+        let home_url: RelayUrl = "https://http-only-relay.invalid".parse().anyerr()?;
+        let home = borrowing(home_url.clone(), &qad_relay)?;
+        let (mut client, ep, local_v4) = borrowed_qad_client(
+            RelayMap::from_iter([home]),
+            true,
+            NetReportConfig::minimal(),
+        )?;
+        let if_state = IfStateDetails::fake();
+
+        for round in 0..3 {
+            let cancel = CancellationToken::new();
+            let r = client
+                .get_report(if_state.clone(), false, cancel.child_token())
+                .await;
+            cancel.cancel();
+
+            assert_eq!(r.global_v4, Some(local_v4), "round {round}: public address");
+            assert_eq!(r.preferred_relay.as_ref(), Some(&home_url), "round {round}");
+        }
+
+        drop(client);
+        ep.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// Where UDP is blocked no relay has a QAD latency. The HTTPS probe that confirms a
+    /// borrowing relay in incremental reports must not then rank it against relays that report
+    /// did not probe, or home would flip after every full report.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn borrowed_qad_host_confirmation_does_not_rank_without_udp() -> Result<()> {
+        use iroh_relay::server;
+
+        let (backup_server, backup) = test_utils::relay().await;
+        let mut http_only_config = server::testing::server_config();
+        http_only_config.quic = None;
+        let http_only = server::Server::spawn(http_only_config)
+            .await
+            .expect("should serve relay");
+        let home_url = http_only.https_url().expect("serves https");
+        let home = borrowing(home_url.clone(), &backup)?;
+        let dial_only = RelayConfig::new(backup.url.clone(), None);
+        let (mut client, ep, _) = borrowed_qad_client(
+            RelayMap::from_iter([home, dial_only]),
+            false,
+            Default::default(),
+        )?;
+        let if_state = IfStateDetails::fake();
+
+        // a full report ranks both relays by HTTPS latency
+        let cancel = CancellationToken::new();
+        let full = client
+            .get_report(if_state.clone(), false, cancel.child_token())
+            .await;
+        cancel.cancel();
+        assert!(full.relay_latency.get(&home_url).is_some(), "{full:?}");
+        assert!(full.relay_latency.get(&backup.url).is_some(), "{full:?}");
+
+        // the next, incremental report probes only the borrowing relay and keeps nothing,
+        // as stock iroh's incremental report without UDP does
+        let cancel = CancellationToken::new();
+        let incremental = client
+            .get_report(if_state.clone(), false, cancel.child_token())
+            .await;
+        cancel.cancel();
+        assert!(
+            incremental.relay_latency.is_empty(),
+            "{:?}",
+            incremental.relay_latency
+        );
+        assert_eq!(incremental.preferred_relay, None);
+
+        drop(client);
+        ep.wait_idle().await;
+        http_only.shutdown().await?;
+        backup_server.shutdown().await?;
         Ok(())
     }
 

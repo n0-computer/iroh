@@ -700,7 +700,7 @@ pub(super) async fn get_relay_addr_ipv6(
     relay_lookup_ipv6_staggered(dns_resolver, relay, port).await
 }
 
-/// Do a staggared ipv4 DNS lookup based on [`RelayConfig`]
+/// Do a staggared ipv4 DNS lookup of the relay's QAD host, see [`RelayConfig::qad_host`]
 ///
 /// `port` is combined with the resolved [`std::net::Ipv4Addr`] to return a [`SocketAddr`]
 #[cfg(not(wasm_browser))]
@@ -709,7 +709,7 @@ async fn relay_lookup_ipv4_staggered(
     relay: &RelayConfig,
     port: u16,
 ) -> Result<SocketAddrV4, GetRelayAddrError> {
-    match relay.url.host() {
+    match relay.qad_host() {
         Some(url::Host::Domain(hostname)) => {
             trace!(%hostname, "Performing DNS A lookup for relay addr");
             match dns_resolver
@@ -741,7 +741,7 @@ async fn relay_lookup_ipv4_staggered(
     }
 }
 
-/// Do a staggared ipv6 DNS lookup based on [`RelayConfig`]
+/// Do a staggared ipv6 DNS lookup of the relay's QAD host, see [`RelayConfig::qad_host`]
 ///
 /// `port` is combined with the resolved [`std::net::Ipv6Addr`] to return a [`SocketAddr`]
 #[cfg(not(wasm_browser))]
@@ -750,7 +750,7 @@ async fn relay_lookup_ipv6_staggered(
     relay: &RelayConfig,
     port: u16,
 ) -> Result<SocketAddrV6, GetRelayAddrError> {
-    match relay.url.host() {
+    match relay.qad_host() {
         Some(url::Host::Domain(hostname)) => {
             trace!(%hostname, "Performing DNS AAAA lookup for relay addr");
             match dns_resolver
