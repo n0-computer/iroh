@@ -37,7 +37,7 @@ missing_debug_implementations = "warn"
 # do.  To enable for a crate set `#![cfg_attr(iroh_docsrs,
 # feature(doc_cfg))]` in the crate.
 # We also have our own `iroh_loom` cfg to enable tokio-rs/loom testing.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(iroh_docsrs)", "cfg(iroh_loom)", "cfg(skip_patchbay)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(iroh_docsrs)", "cfg(iroh_loom)", "cfg(skip_patchbay)", "cfg(webview_sockets)"] }
 
 [workspace.lints.clippy]
 unused_async = "warn"
@@ -58,3 +58,7 @@ trait_method_marked_deprecated = { required-update = "minor" }
 type_associated_const_marked_deprecated = { required-update = "minor" }
 type_marked_deprecated = { required-update = "minor" }
 type_method_marked_deprecated = { required-update = "minor"}
+
+[patch.crates-io]
+# Fork with a UdpSocket backed by webview-sockets under `--cfg webview_sockets`.
+netwatch = { git = "https://github.com/n0-computer/net-tools", branch = "feat/webview-sockets-0.20.3" }

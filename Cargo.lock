@@ -3102,8 +3102,6 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3131,6 +3129,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "web-sys",
+ "webview-sockets",
  "windows",
  "windows-result 0.4.1",
  "wmi",
@@ -5661,6 +5660,24 @@ checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "webview-sockets"
+version = "0.1.0"
+source = "git+https://github.com/Frando/webview-sockets?branch=main#80e78ce945844e08892ca1a72d0248e9c6c42a1d"
+dependencies = [
+ "js-sys",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "webview-sockets-proto",
+]
+
+[[package]]
+name = "webview-sockets-proto"
+version = "0.1.0"
+source = "git+https://github.com/Frando/webview-sockets?branch=main#80e78ce945844e08892ca1a72d0248e9c6c42a1d"
 
 [[package]]
 name = "whoami"
