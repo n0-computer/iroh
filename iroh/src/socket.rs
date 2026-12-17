@@ -19,6 +19,7 @@ use std::{
     fmt::Display,
     io,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -897,7 +898,6 @@ impl EndpointInner {
 
         let address_lookup =
             address_lookup::AddressLookupServices::with_metrics(metrics.address_lookup.clone());
-        let port_mapper = portmapper::create_client(&portmapper_config);
 
         let relay_transport_configs: Vec<_> = transport_configs
             .iter()
@@ -947,21 +947,26 @@ impl EndpointInner {
         )
         .map_err(|err| e!(BindError::Sockets, err))?;
 
-        if let Some(v4_port) = transports.local_addrs().into_iter().find_map(|t| {
+        let v4_port = transports.local_addrs().into_iter().find_map(|t| {
             if let transports::Addr::Ip(SocketAddr::V4(addr)) = t {
                 Some(addr.port())
             } else {
                 None
             }
-        }) {
-            // NOTE: we can end up with a zero port if `netwatch::UdpSocket::socket_addr` fails
-            match v4_port.try_into() {
-                Ok(non_zero_port) => {
-                    port_mapper.update_local_port(non_zero_port);
-                }
-                Err(_zero_port) => debug!("Skipping port mapping with zero local port"),
+        });
+        // NOTE: we can end up with a zero port if `netwatch::UdpSocket::socket_addr` fails
+        let port_mapper = match v4_port.map(NonZeroU16::try_from) {
+            Some(Ok(local_port)) => {
+                let port_mapper = portmapper::create_client(&portmapper_config);
+                port_mapper.update_local_port(local_port);
+                port_mapper
             }
-        }
+            Some(Err(_zero_port)) => {
+                debug!("Skipping port mapping with zero local port");
+                portmapper::create_client(&portmapper::PortmapperConfig::Disabled)
+            }
+            None => portmapper::create_client(&portmapper::PortmapperConfig::Disabled),
+        };
 
         let (actor_sender, actor_receiver) = mpsc::channel(256);
 
