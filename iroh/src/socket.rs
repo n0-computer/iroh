@@ -94,7 +94,8 @@ pub(crate) mod mapped_addrs;
 pub(crate) mod remote_map;
 pub(crate) mod transports;
 
-use self::mapped_addrs::{EndpointIdMappedAddr, MappedAddr};
+pub(crate) use self::mapped_addrs::MappedAddrEntry;
+use self::mapped_addrs::{EndpointIdMappedAddr, MappedAddr, RecentAddrs};
 pub use self::metrics::Metrics;
 
 // TODO: Use this
@@ -358,6 +359,9 @@ pub(crate) struct Socket {
     ipv6_reported: Arc<AtomicBool>,
     /// Maps for resolving mapped addrs to/from IP and relay addresses.
     mapped_addrs: MappedAddrs,
+    /// Injects received datagrams into the first relay transport.
+    #[cfg(test)]
+    relay_recv_injector: Option<mpsc::Sender<transports::RelayRecvDatagram>>,
 
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
@@ -534,6 +538,35 @@ impl Socket {
         self.mapped_addrs.to_transport_addr(addr)
     }
 
+    /// Injects datagrams from `count` random endpoints, as a malicious relay at `url` could.
+    #[cfg(test)]
+    pub(crate) async fn inject_forged_relay_datagrams(&self, url: &RelayUrl, count: usize) {
+        let Some(injector) = &self.relay_recv_injector else {
+            return;
+        };
+        for _ in 0..count {
+            let datagram = transports::RelayRecvDatagram {
+                url: url.clone(),
+                src: SecretKey::from_bytes(&rand::random()).public(),
+                datagrams: iroh_relay::protos::relay::Datagrams::from(b"x"),
+            };
+            if injector.send(datagram).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Returns the number of relay mapped addresses.
+    #[cfg(test)]
+    pub(crate) fn relay_addrs_len(&self) -> usize {
+        self.mapped_addrs.relay_addrs.len()
+    }
+
+    /// Returns a handle keeping the mapped address `addr` alive, if it has an entry.
+    pub(crate) fn hold_mapped_addr(&self, addr: SocketAddr) -> Option<MappedAddrEntry> {
+        self.mapped_addrs.hold(addr)
+    }
+
     pub(crate) fn to_local_transport_addr(
         &self,
         local_ip: Option<IpAddr>,
@@ -584,6 +617,7 @@ impl Socket {
         bufs: &mut [io::IoSliceMut<'_>],
         metas: &mut [noq_udp::RecvMeta],
         recv_infos: &[transports::RecvInfo],
+        recent_addrs: &mut RecentAddrs,
     ) {
         assert_eq!(bufs.len(), metas.len(), "non matching bufs & metas");
         assert_eq!(
@@ -646,7 +680,10 @@ impl Socket {
                         .relay_addrs
                         .get(&(src_url.clone(), *src_node))
                     {
-                        Some(mapped_addr) => noq_meta.addr = mapped_addr.private_socket_addr(),
+                        Some(handle) => {
+                            noq_meta.addr = handle.addr().private_socket_addr();
+                            recent_addrs.relay.insert(src_url, handle);
+                        }
                         // Noq skips empty datagrams.
                         None => noq_meta.len = 0,
                     }
@@ -656,17 +693,19 @@ impl Socket {
                         .socket
                         .recv_data_custom
                         .inc_by(noq_meta.len as _);
-                    let Some(mapped_addr) = self.mapped_addrs.custom_addrs.get(remote) else {
+                    let Some(handle) = self.mapped_addrs.custom_addrs.get(remote) else {
                         noq_meta.len = 0;
                         continue;
                     };
-                    noq_meta.addr = mapped_addr.private_socket_addr();
+                    noq_meta.addr = handle.addr().private_socket_addr();
+                    recent_addrs.custom.insert(&remote.id(), handle);
                     if let Some(local) = recv_info.local() {
-                        let Some(local_mapped) = self.mapped_addrs.custom_addrs.get(local) else {
+                        let Some(handle) = self.mapped_addrs.custom_addrs.get(local) else {
                             noq_meta.len = 0;
                             continue;
                         };
-                        noq_meta.dst_ip = Some(local_mapped.private_socket_addr().ip());
+                        noq_meta.dst_ip = Some(handle.addr().private_socket_addr().ip());
+                        recent_addrs.custom.insert(&local.id(), handle);
                     }
                 }
             }
@@ -954,6 +993,8 @@ impl EndpointInner {
             shutdown_token.child_token(),
         )
         .map_err(|err| e!(BindError::Sockets, err))?;
+        #[cfg(test)]
+        let relay_recv_injector = transports.relay_recv_injector();
 
         if let Some(v4_port) = transports.local_addrs().into_iter().find_map(|t| {
             if let transports::Addr::Ip(SocketAddr::V4(addr)) = t {
@@ -1002,6 +1043,8 @@ impl EndpointInner {
             shutdown: shutdown_state,
             ipv6_reported,
             mapped_addrs: remote_map.mapped_addrs.clone(),
+            #[cfg(test)]
+            relay_recv_injector,
             address_lookup,
             relay_map: relay_map.clone(),
             address_lookup_user_data: RwLock::new(address_lookup_user_data),
@@ -1343,7 +1386,8 @@ impl EndpointInner {
         let reply = rx.await.map_err(|_| RemoteStateActorStoppedError::new())?;
         match reply {
             Ok(()) => match self.mapped_addrs.endpoint_addrs.get(&remote_id) {
-                Some(mapped_addr) => Ok(Ok(mapped_addr)),
+                // The actor holds the entry, so dropping this handle keeps it.
+                Some(handle) => Ok(Ok(handle.addr())),
                 // A mapped address collision is as unexpected as a stopped actor.
                 None => Err(RemoteStateActorStoppedError::new()),
             },
@@ -1376,13 +1420,14 @@ impl EndpointInner {
         &self,
         remote: EndpointId,
         conn: noq::Connection,
+        accept_handle: Option<MappedAddrEntry>,
     ) -> impl Future<Output = Result<PathStateReceiver, RemoteStateActorStoppedError>> + Send + 'static
     {
         let (tx, rx) = oneshot::channel();
         let sender = self.actor_sender.clone();
         async move {
             sender
-                .send(ActorMessage::AddConnection(remote, conn, tx))
+                .send(ActorMessage::AddConnection(remote, conn, accept_handle, tx))
                 .await
                 .map_err(|_| RemoteStateActorStoppedError::new())?;
             rx.await.map_err(|_| RemoteStateActorStoppedError::new())
@@ -1404,6 +1449,7 @@ enum ActorMessage {
     AddConnection(
         EndpointId,
         noq::Connection,
+        Option<MappedAddrEntry>,
         oneshot::Sender<PathStateReceiver>,
     ),
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
@@ -1820,8 +1866,10 @@ impl Actor {
             ActorMessage::ResolveRemote(addr, tx) => {
                 self.remote_map.resolve_remote(addr, tx).await;
             }
-            ActorMessage::AddConnection(remote, conn, tx) => {
-                self.remote_map.add_connection(remote, conn, tx).await;
+            ActorMessage::AddConnection(remote, conn, accept_handle, tx) => {
+                self.remote_map
+                    .add_connection(remote, conn, accept_handle, tx)
+                    .await;
             }
             ActorMessage::DirectAddrRefresh => {
                 #[cfg(not(wasm_browser))]

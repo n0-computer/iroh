@@ -25,8 +25,9 @@ mod actor;
 
 pub(crate) use self::actor::{
     Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
+    RelayRecvDatagram,
 };
-use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
+use self::actor::{RelayActor, RelayActorMessage, RelaySendItem};
 
 type RelayAddrWatcher =
     n0_watcher::Map<n0_watcher::Direct<Option<RelayStatus>>, Option<(RelayUrl, EndpointId)>>;
@@ -43,6 +44,9 @@ pub(crate) struct RelayTransport {
     _actor_handle: AbortOnDropHandle<()>,
     my_relay: HomeRelayWatch,
     my_endpoint_id: EndpointId,
+    /// Injects received datagrams, as if they arrived from a relay.
+    #[cfg(test)]
+    pub(crate) recv_injector: mpsc::Sender<RelayRecvDatagram>,
 }
 
 impl std::fmt::Display for RelayTransport {
@@ -62,6 +66,8 @@ impl RelayTransport {
         let my_endpoint_id = config.secret_key.public();
         let my_relay = config.my_relay.clone();
 
+        #[cfg(test)]
+        let recv_injector = relay_datagram_recv_tx.clone();
         let relay_actor = RelayActor::new(config, relay_datagram_recv_tx, cancel_token);
 
         let actor_handle = AbortOnDropHandle::new(task::spawn(
@@ -81,6 +87,8 @@ impl RelayTransport {
             _actor_handle: actor_handle,
             my_relay,
             my_endpoint_id,
+            #[cfg(test)]
+            recv_injector,
         }
     }
 

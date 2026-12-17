@@ -21,7 +21,7 @@ use crate::{
     endpoint::RelayStatus,
     metrics::EndpointMetrics,
     net_report::Report,
-    socket::mapped_addrs::{AddrMap, CustomMappedAddr},
+    socket::mapped_addrs::{AddrMap, CustomMappedAddr, RecentAddrs},
 };
 
 pub(crate) mod custom;
@@ -35,6 +35,8 @@ use custom::{CustomEndpoint, CustomSender, CustomTransport};
 pub(crate) use self::ip::Config as IpConfig;
 #[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
+#[cfg(test)]
+pub(crate) use self::relay::RelayRecvDatagram;
 pub(crate) use self::relay::{
     HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
 };
@@ -57,6 +59,8 @@ pub(crate) struct Transports {
     /// Cache for per-packet recv info, to speed up access
     recv_infos: [RecvInfo; noq_udp::BATCH_SIZE],
     consecutive_total_recv_failures: usize,
+    /// Keeps the mapped addresses of recently received datagrams alive.
+    recent_addrs: RecentAddrs,
 }
 
 /// Combined watcher type for all ip transports
@@ -248,7 +252,16 @@ impl Transports {
             poll_recv_counter: Default::default(),
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
+            recent_addrs: Default::default(),
         })
+    }
+
+    /// Returns a sender injecting received datagrams into the first relay transport.
+    #[cfg(test)]
+    pub(crate) fn relay_recv_injector(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Sender<RelayRecvDatagram>> {
+        self.relay.first().map(|relay| relay.recv_injector.clone())
     }
 
     pub(crate) fn poll_recv(
@@ -268,7 +281,12 @@ impl Transports {
             Poll::Pending => Poll::Pending,
             Poll::Ready(0) => Poll::Ready(Ok(0)),
             Poll::Ready(n) => {
-                sock.process_datagrams(&mut bufs[..n], &mut metas[..n], &self.recv_infos[..n]);
+                sock.process_datagrams(
+                    &mut bufs[..n],
+                    &mut metas[..n],
+                    &self.recv_infos[..n],
+                    &mut self.recent_addrs,
+                );
                 Poll::Ready(Ok(n))
             }
         }
@@ -762,7 +780,9 @@ impl LocalTransportAddr {
             Addr::Custom(_) => {
                 let addr = noq_local_ip
                     .and_then(|ip_addr| CustomMappedAddr::try_from(ip_addr).ok())
-                    .and_then(|custom_mapped_addr| custom_mapped_addrs.lookup(&custom_mapped_addr));
+                    .and_then(|custom_mapped_addr| {
+                        custom_mapped_addrs.lookup_key(&custom_mapped_addr)
+                    });
                 LocalTransportAddr::Custom(addr)
             }
         }
@@ -1180,7 +1200,11 @@ impl noq::UdpSender for Sender {
 
         let network_path = match mapped_addr {
             MultipathMappedAddr::Mixed(mapped_addr) => {
-                let Some(endpoint_id) = self.sock.mapped_addrs.endpoint_addrs.lookup(&mapped_addr)
+                let Some(endpoint_id) = self
+                    .sock
+                    .mapped_addrs
+                    .endpoint_addrs
+                    .lookup_key(&mapped_addr)
                 else {
                     error!(dst = ?mapped_addr, "unknown NodeIdMappedAddr, dropped transmit");
                     return Poll::Ready(Ok(()));
@@ -1225,7 +1249,7 @@ impl noq::UdpSender for Sender {
                     .sock
                     .mapped_addrs
                     .relay_addrs
-                    .lookup(&relay_mapped_addr)
+                    .lookup_key(&relay_mapped_addr)
                 {
                     Some((url, endpoint_id)) => FourTuple::Relay { url, endpoint_id },
                     None => {
@@ -1239,13 +1263,13 @@ impl noq::UdpSender for Sender {
                     .sock
                     .mapped_addrs
                     .custom_addrs
-                    .lookup(&custom_mapped_addr)
+                    .lookup_key(&custom_mapped_addr)
                 {
                     Some(addr) => {
                         let local = noq_transmit
                             .src_ip
                             .and_then(|ip_addr| CustomMappedAddr::try_from(ip_addr).ok())
-                            .and_then(|addr| self.sock.mapped_addrs.custom_addrs.lookup(&addr));
+                            .and_then(|addr| self.sock.mapped_addrs.custom_addrs.lookup_key(&addr));
                         FourTuple::Custom {
                             remote: addr,
                             local,
@@ -1399,6 +1423,7 @@ mod tests {
             poll_recv_counter: 0,
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
+            recent_addrs: Default::default(),
         };
         let mut sender = transports.create_sender();
         // Without GSO the limit is already 1, so there is nothing to go stale.
@@ -1453,13 +1478,13 @@ mod tests {
             })
         });
         let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let relay_handle = sock
+            .mapped_addrs
+            .relay_addrs
+            .get(&(relay_url, endpoint.id()))
+            .unwrap();
         let transmit = noq_udp::Transmit {
-            destination: sock
-                .mapped_addrs
-                .relay_addrs
-                .get(&(relay_url, endpoint.id()))
-                .expect("no collision")
-                .private_socket_addr(),
+            destination: relay_handle.addr().private_socket_addr(),
             ecn: None,
             contents: b"datagram",
             segment_size: None,
@@ -1494,6 +1519,7 @@ mod tests {
             poll_recv_counter: 0,
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
+            recent_addrs: Default::default(),
         }
     }
 

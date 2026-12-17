@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
@@ -30,12 +30,13 @@ pub use self::{
     path_watcher::{Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream},
     remote_info::{RemoteInfo, TransportAddrInfo, TransportAddrUsage},
 };
-use super::{MappedAddrs, Source};
+use super::{MappedAddrs, PathHandles, Source};
 use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
     socket::{
         Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
+        mapped_addrs::{EndpointIdAddrHandle, MappedAddrEntry},
         remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
     },
@@ -125,6 +126,18 @@ struct State {
     local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
     /// The mapped addresses for this endpoint.
     mapped_addrs: MappedAddrs,
+    /// Keeps this endpoint's [`EndpointIdMappedAddr`] alive while the actor runs.
+    ///
+    /// [`EndpointIdMappedAddr`]: crate::socket::mapped_addrs::EndpointIdMappedAddr
+    _endpoint_handle: Option<EndpointIdAddrHandle>,
+    /// Keeps the mapped addresses of the relay and custom addresses in [`Self::paths`] alive.
+    ///
+    /// Responses to a dial may arrive from any of them, so they must exist before dialing.
+    addr_handles: HashMap<transports::Addr, MappedAddrEntry>,
+    /// Keeps the mapped addresses of paths opened by this actor alive.
+    ///
+    /// Entries are removed once their remote address leaves [`Self::addr_handles`].
+    opened_paths: HashMap<transports::FourTuple, PathHandles>,
     /// Address lookup service, cloned from the socket.
     address_lookup: AddressLookupServices,
 
@@ -180,6 +193,7 @@ impl RemoteStateActor {
         endpoint_id: EndpointId,
         local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
         mapped_addrs: MappedAddrs,
+        endpoint_handle: Option<EndpointIdAddrHandle>,
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
@@ -191,6 +205,9 @@ impl RemoteStateActor {
                 metrics: metrics.clone(),
                 local_direct_addrs,
                 mapped_addrs,
+                _endpoint_handle: endpoint_handle,
+                addr_handles: Default::default(),
+                opened_paths: Default::default(),
                 address_lookup,
                 connections_close: Default::default(),
                 path_events: Default::default(),
@@ -361,8 +378,8 @@ impl RemoteStateActor {
                 self.state
                     .handle_msg_send_datagram(sender, transmit, send_tasks);
             }
-            RemoteStateMessage::AddConnection(handle, tx) => {
-                self.handle_msg_add_connection(handle, tx);
+            RemoteStateMessage::AddConnection(handle, accept_handle, tx) => {
+                self.handle_msg_add_connection(handle, accept_handle, tx);
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
                 self.state.handle_msg_resolve_remote(addrs, tx);
@@ -387,8 +404,10 @@ impl RemoteStateActor {
     fn handle_msg_add_connection(
         &mut self,
         conn: noq::Connection,
+        accept_handle: Option<MappedAddrEntry>,
         tx: oneshot::Sender<PathStateReceiver>,
     ) {
+        let accept_handle = accept_handle.filter(|handle| self.state.is_own(handle));
         let (path_state_sender, path_state_receiver) = PathStateSender::new();
         self.state.metrics.num_conns_opened.inc();
         // Remove any conflicting stable_ids from the local state.
@@ -416,6 +435,8 @@ impl RemoteStateActor {
                 handle: conn.weak_handle(),
                 path_state: path_state_sender,
                 paths: Default::default(),
+                path_handles: Default::default(),
+                _accept_handle: accept_handle,
                 has_been_direct: false,
             })
             .into_mut();
@@ -874,6 +895,7 @@ impl State {
     ) {
         let addrs = to_transports_addr(self.endpoint_id, addrs);
         self.paths.insert_multiple(addrs, Source::App);
+        self.sync_addr_handles();
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
@@ -934,6 +956,7 @@ impl State {
                     let addrs =
                         to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs);
                     self.paths.insert_multiple(addrs, source);
+                    self.sync_addr_handles();
                 }
             }
         }
@@ -999,9 +1022,16 @@ impl State {
         conn_state: &mut ConnectionState,
         path: &noq::Path,
     ) -> Option<transports::FourTuple> {
-        let network_path = self
+        let (network_path, handles) = self
             .mapped_addrs
             .to_transport_tuple(&path.network_path().ok()?)?;
+        if let transports::FourTuple::Relay { endpoint_id, .. } = &network_path
+            && *endpoint_id != self.endpoint_id
+        {
+            // A relay can label datagrams with any source endpoint.
+            warn!(%network_path, "relay path names another endpoint, not registering it");
+            return None;
+        }
         event!(
             target: "iroh::_events::path::open",
             Level::DEBUG,
@@ -1010,7 +1040,7 @@ impl State {
             path_id=%path.id(),
             %network_path,
         );
-        conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
+        conn_state.add_open_path(network_path.clone(), handles, path.id(), &self.metrics);
         if network_path.is_relay()
             && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
         {
@@ -1020,7 +1050,34 @@ impl State {
         self.set_path_status(conn_id, path, &network_path);
         self.paths
             .insert_open_path(network_path.remote(), Source::Connection);
+        self.sync_addr_handles();
         Some(network_path)
+    }
+
+    /// Returns whether `handle` is an address of this endpoint.
+    ///
+    /// Relay handles name an endpoint, custom handles are always accepted.
+    fn is_own(&self, handle: &MappedAddrEntry) -> bool {
+        match handle {
+            MappedAddrEntry::Relay(handle) => handle.key().1 == self.endpoint_id,
+            MappedAddrEntry::Custom(_) => true,
+        }
+    }
+
+    /// Updates [`Self::addr_handles`] and [`Self::opened_paths`] to match [`Self::paths`].
+    fn sync_addr_handles(&mut self) {
+        let addrs: HashSet<&transports::Addr> = self.paths.addrs().collect();
+        self.addr_handles.retain(|addr, _| addrs.contains(addr));
+        for addr in addrs {
+            if !self.addr_handles.contains_key(addr)
+                && let Some(handle) = self.mapped_addrs.get(addr)
+            {
+                self.addr_handles.insert(addr.clone(), handle);
+            }
+        }
+        let addr_handles = &self.addr_handles;
+        self.opened_paths
+            .retain(|path, _| addr_handles.contains_key(&path.remote()));
     }
 
     fn set_path_status(
@@ -1065,9 +1122,12 @@ impl State {
             return;
         }
 
-        let Some(mapped_4tuple) = self.mapped_addrs.to_mapped_tuple(open_4tuple) else {
+        let Some((mapped_4tuple, handles)) = self.mapped_addrs.to_mapped_tuple(open_4tuple) else {
             return;
         };
+        if handles.remote.is_some() {
+            self.opened_paths.insert(open_4tuple.clone(), handles);
+        }
         let path_status = self.path_status_for_addr(open_4tuple);
 
         let fut = conn.open_path_ensure(mapped_4tuple, path_status);
@@ -1201,8 +1261,14 @@ pub(crate) enum RemoteStateMessage {
     /// but only update to a strong [`noq::Connection`] for brief moments.
     ///
     /// The actor will actively manage paths on the connection and start holepunching as needed.
+    ///
+    /// The handle keeps the mapped address an accepted connection was received from alive.
     #[debug("AddConnection({})", _0.stable_id())]
-    AddConnection(noq::Connection, oneshot::Sender<PathStateReceiver>),
+    AddConnection(
+        noq::Connection,
+        Option<MappedAddrEntry>,
+        oneshot::Sender<PathStateReceiver>,
+    ),
     /// Asks if there is any possible path that could be used.
     ///
     /// This adds the provided transport addresses to the list of potential paths for this
@@ -1277,6 +1343,10 @@ struct ConnectionState {
     /// event. The noq established event is only emitted once at least one datagram is
     /// received from the peer on the path.
     paths: FxHashMap<PathId, transports::FourTuple>,
+    /// Keeps the mapped addresses of [`Self::paths`] alive.
+    path_handles: FxHashMap<PathId, PathHandles>,
+    /// Keeps the mapped address an accepted connection was received from alive.
+    _accept_handle: Option<MappedAddrEntry>,
     /// Whether this connection has ever had a direct path.
     ///
     /// Used for recording metrics.
@@ -1288,6 +1358,7 @@ impl ConnectionState {
     fn add_open_path(
         &mut self,
         network_path: transports::FourTuple,
+        handles: PathHandles,
         path_id: PathId,
         metrics: &Arc<SocketMetrics>,
     ) {
@@ -1302,6 +1373,7 @@ impl ConnectionState {
         }
 
         self.paths.insert(path_id, network_path.clone());
+        self.path_handles.insert(path_id, handles);
         if let Some(conn) = self.handle.upgrade()
             && let Some(path) = conn.path(path_id)
         {
@@ -1316,6 +1388,7 @@ impl ConnectionState {
         path_id: &PathId,
         conn: &noq::Connection,
     ) -> Option<transports::FourTuple> {
+        self.path_handles.remove(path_id);
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)

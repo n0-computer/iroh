@@ -32,8 +32,8 @@ pub(crate) use self::remote_state::{
 use super::{
     DirectAddr, Metrics as SocketMetrics,
     mapped_addrs::{
-        AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MappedAddr, MultipathMappedAddr,
-        RelayMappedAddr,
+        AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MappedAddr, MappedAddrEntry,
+        MultipathMappedAddr, RelayMappedAddr,
     },
     transports,
 };
@@ -84,97 +84,153 @@ pub(crate) struct MappedAddrs {
 impl MappedAddrs {
     /// Converts a possibly mapped-IP address into a [`transports::Addr`].
     pub(crate) fn to_transport_addr(&self, addr: SocketAddr) -> Option<transports::Addr> {
-        to_transport_addr(addr, &self.relay_addrs, &self.custom_addrs)
+        self.lookup(addr).map(|(addr, _)| addr)
+    }
+
+    /// Returns a handle keeping the mapped address `addr` alive, if it has an entry.
+    pub(crate) fn hold(&self, addr: SocketAddr) -> Option<MappedAddrEntry> {
+        self.lookup(addr).and_then(|(_, handle)| handle)
     }
 
     /// Converts a possibly mapped-IP 4-tuple into a [`transports::FourTuple`].
+    ///
+    /// The returned handles keep the mapped addresses of the 4-tuple alive.
     pub(crate) fn to_transport_tuple(
         &self,
         four_tuple: &noq::FourTuple,
-    ) -> Option<transports::FourTuple> {
-        let remote = to_transport_addr(four_tuple.remote(), &self.relay_addrs, &self.custom_addrs)?;
+    ) -> Option<(transports::FourTuple, PathHandles)> {
+        let (remote, remote_handle) = self.lookup(four_tuple.remote())?;
         let local = LocalTransportAddr::from_noq_local_ip(
             four_tuple.local_ip(),
             &remote,
             &self.custom_addrs,
         );
-        Some(transports::FourTuple::new(remote, local))
+        let local_handle = match &local {
+            LocalTransportAddr::Custom(Some(local)) => {
+                Some(MappedAddrEntry::Custom(self.custom_addrs.get(local)?))
+            }
+            _ => None,
+        };
+        let handles = PathHandles {
+            remote: remote_handle,
+            local: local_handle,
+        };
+        Some((transports::FourTuple::new(remote, local), handles))
     }
 
     /// Converts a [`transports::FourTuple`] to a mapped-IP 4-tuple.
     ///
-    /// Returns `None` if a mapped address collides with another key's.
+    /// The returned handles keep the mapped addresses of the 4-tuple alive. Returns `None` if
+    /// a mapped address collides with another key's.
     pub(crate) fn to_mapped_tuple(
         &self,
         four_tuple: &transports::FourTuple,
-    ) -> Option<noq::FourTuple> {
-        let (remote, local) = match four_tuple {
-            transports::FourTuple::Ip { remote, local } => (*remote, *local),
-            transports::FourTuple::Relay { url, endpoint_id } => (
-                self.relay_addrs
-                    .get(&(url.clone(), *endpoint_id))?
-                    .private_socket_addr(),
-                None,
-            ),
+    ) -> Option<(noq::FourTuple, PathHandles)> {
+        let (remote, local, handles) = match four_tuple {
+            transports::FourTuple::Ip { remote, local } => {
+                (*remote, *local, PathHandles::default())
+            }
+            transports::FourTuple::Relay { url, endpoint_id } => {
+                let remote = self.relay_addrs.get(&(url.clone(), *endpoint_id))?;
+                let addr = remote.addr().private_socket_addr();
+                let handles = PathHandles {
+                    remote: Some(MappedAddrEntry::Relay(remote)),
+                    local: None,
+                };
+                (addr, None, handles)
+            }
             transports::FourTuple::Custom { remote, local } => {
-                let remote = self.custom_addrs.get(remote)?.private_socket_addr();
+                let remote = self.custom_addrs.get(remote)?;
                 let local = match local {
-                    Some(local) => Some(self.custom_addrs.get(local)?.private_socket_addr().ip()),
+                    Some(local) => Some(self.custom_addrs.get(local)?),
                     None => None,
                 };
-                (remote, local)
+                let remote_addr = remote.addr().private_socket_addr();
+                let local_ip = local
+                    .as_ref()
+                    .map(|local| local.addr().private_socket_addr().ip());
+                let handles = PathHandles {
+                    remote: Some(MappedAddrEntry::Custom(remote)),
+                    local: local.map(MappedAddrEntry::Custom),
+                };
+                (remote_addr, local_ip, handles)
             }
         };
-        Some(noq::FourTuple::new(remote, local))
+        Some((noq::FourTuple::new(remote, local), handles))
+    }
+
+    /// Returns a handle keeping the mapped address of `addr` alive.
+    ///
+    /// Returns `None` for IP addresses, and if a mapped address collides with another
+    /// key's.
+    pub(crate) fn get(&self, addr: &transports::Addr) -> Option<MappedAddrEntry> {
+        match addr {
+            transports::Addr::Ip(_) => None,
+            transports::Addr::Relay(url, endpoint_id) => self
+                .relay_addrs
+                .get(&(url.clone(), *endpoint_id))
+                .map(MappedAddrEntry::Relay),
+            transports::Addr::Custom(addr) => {
+                self.custom_addrs.get(addr).map(MappedAddrEntry::Custom)
+            }
+        }
+    }
+
+    /// Converts a mapped socket address to a transport address and a handle to its entry.
+    ///
+    /// The handle is `None` for IP addresses. Returns `None` for
+    /// [`MultipathMappedAddr::Mixed`] addresses and unknown mapped addresses.
+    fn lookup(&self, addr: SocketAddr) -> Option<(transports::Addr, Option<MappedAddrEntry>)> {
+        match MultipathMappedAddr::from(addr) {
+            MultipathMappedAddr::Mixed(_) => {
+                error!(
+                    "Failed to convert addr to transport addr: Mixed mapped addr has no transport address"
+                );
+                None
+            }
+            MultipathMappedAddr::Relay(relay_mapped_addr) => {
+                match self.relay_addrs.lookup(&relay_mapped_addr) {
+                    Some(handle) => {
+                        let addr = transports::Addr::from(handle.key().clone());
+                        Some((addr, Some(MappedAddrEntry::Relay(handle))))
+                    }
+                    None => {
+                        error!(
+                            "Failed to convert addr to transport addr: Unknown relay mapped addr"
+                        );
+                        None
+                    }
+                }
+            }
+            MultipathMappedAddr::Custom(custom_mapped_addr) => {
+                match self.custom_addrs.lookup(&custom_mapped_addr) {
+                    Some(handle) => {
+                        let addr = transports::Addr::Custom(handle.key().clone());
+                        Some((addr, Some(MappedAddrEntry::Custom(handle))))
+                    }
+                    None => {
+                        error!(
+                            "Failed to convert addr to transport addr: Unknown custom mapped addr"
+                        );
+                        None
+                    }
+                }
+            }
+            MultipathMappedAddr::Ip(addr) => Some((transports::Addr::from(addr), None)),
+        }
     }
 }
 
-/// Converts a mapped socket address to a transport address.
-///
-/// This takes a socket address, converts it into a [`MultipathMappedAddr`] and then tries
-/// to convert the mapped address into a [`transports::Addr`].
-///
-/// Returns `Some` with the transport address for IP, relay, or custom mapped addresses
-/// if an entry exists in the corresponding map.
-///
-/// Returns `None` for [`MultipathMappedAddr::Mixed`] addresses or unknown mapped addresses.
-fn to_transport_addr(
-    addr: impl Into<MultipathMappedAddr>,
-    relay_addrs: &AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
-    custom_addrs: &AddrMap<CustomAddr, CustomMappedAddr>,
-) -> Option<transports::Addr> {
-    match addr.into() {
-        MultipathMappedAddr::Mixed(_) => {
-            error!(
-                "Failed to convert addr to transport addr: Mixed mapped addr has no transport address"
-            );
-            None
-        }
-        MultipathMappedAddr::Relay(relay_mapped_addr) => {
-            match relay_addrs.lookup(&relay_mapped_addr) {
-                Some(parts) => Some(transports::Addr::from(parts)),
-                None => {
-                    error!("Failed to convert addr to transport addr: Unknown relay mapped addr");
-                    None
-                }
-            }
-        }
-        MultipathMappedAddr::Custom(custom_mapped_addr) => {
-            match custom_addrs.lookup(&custom_mapped_addr) {
-                Some(custom_addr) => Some(transports::Addr::Custom(custom_addr)),
-                None => {
-                    error!("Failed to convert addr to transport addr: Unknown custom mapped addr");
-                    None
-                }
-            }
-        }
-        MultipathMappedAddr::Ip(addr) => Some(transports::Addr::from(addr)),
-    }
+/// Handles keeping the mapped addresses of a path alive.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PathHandles {
+    /// The handle of the remote address, `None` for IP paths.
+    pub(crate) remote: Option<MappedAddrEntry>,
+    /// The handle of the local address, only set for custom paths.
+    #[allow(dead_code, reason = "only kept alive")]
+    pub(crate) local: Option<MappedAddrEntry>,
 }
 
-/// Stores the state required for starting and cleaning up the `RemoteStateActor`s.
-///
-/// When this is dropped, this will abort all tasks.
 #[derive(Debug)]
 struct Tasks {
     //
@@ -325,10 +381,14 @@ impl RemoteMap {
         &mut self,
         remote: EndpointId,
         conn: noq::Connection,
+        accept_handle: Option<MappedAddrEntry>,
         tx: oneshot::Sender<PathStateReceiver>,
     ) {
-        self.send_to_actor(remote, RemoteStateMessage::AddConnection(conn, tx))
-            .await
+        self.send_to_actor(
+            remote,
+            RemoteStateMessage::AddConnection(conn, accept_handle, tx),
+        )
+        .await
     }
 
     /// Sends a message to a `RemoteStateActor`, starting it if not running already.
@@ -376,12 +436,12 @@ impl Tasks {
         initial_msgs: Vec<RemoteStateMessage>,
         mapped_addrs: &MappedAddrs,
     ) -> mpsc::Sender<RemoteStateMessage> {
-        // Ensure there is a RemoteMappedAddr for this EndpointId.
-        mapped_addrs.endpoint_addrs.get(&eid);
+        let endpoint_handle = mapped_addrs.endpoint_addrs.get(&eid);
         let sender = RemoteStateActor::new(
             eid,
             self.local_direct_addrs.clone(),
             mapped_addrs.clone(),
+            endpoint_handle,
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),

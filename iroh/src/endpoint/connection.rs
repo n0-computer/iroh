@@ -47,7 +47,7 @@ use crate::{
         },
     },
     socket::{
-        RemoteStateActorStoppedError,
+        MappedAddrEntry, RemoteStateActorStoppedError,
         remote_map::{PathEventStream, PathList, PathListStream, PathStateReceiver},
         transports::{self, LocalTransportAddr},
     },
@@ -112,9 +112,11 @@ impl Future for Accept<'_> {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Ready(Some(inner)) => {
+                let addr_handle = this.ep.inner.hold_mapped_addr(inner.remote_address());
                 let incoming = Incoming {
                     inner,
                     ep: this.ep.clone(),
+                    mapped_addr: addr_handle,
                 };
                 event!(
                     target: "iroh::_events::conn::incoming",
@@ -133,6 +135,7 @@ impl Future for Accept<'_> {
 pub struct Incoming {
     inner: noq::Incoming,
     ep: Endpoint,
+    mapped_addr: Option<MappedAddrEntry>,
 }
 
 impl Incoming {
@@ -148,7 +151,7 @@ impl Incoming {
     pub fn accept(self) -> Result<Accepting, ConnectionError> {
         self.inner
             .accept()
-            .map(|conn| Accepting::new(conn, self.ep))
+            .map(|conn| Accepting::new(conn, self.ep, self.mapped_addr))
     }
 
     /// Accepts this incoming connection using a custom configuration.
@@ -168,7 +171,7 @@ impl Incoming {
     ) -> Result<Accepting, ConnectionError> {
         self.inner
             .accept_with(server_config.to_inner_arc())
-            .map(|conn| Accepting::new(conn, self.ep))
+            .map(|conn| Accepting::new(conn, self.ep, self.mapped_addr))
     }
 
     /// Rejects this incoming connection attempt.
@@ -183,9 +186,13 @@ impl Incoming {
     /// Errors if `remote_address_validated()` is true.
     #[allow(clippy::result_large_err)]
     pub fn retry(self) -> Result<(), RetryError> {
-        self.inner
-            .retry()
-            .map_err(|err| e!(RetryError { err, ep: self.ep }))
+        self.inner.retry().map_err(|err| {
+            e!(RetryError {
+                err,
+                ep: self.ep,
+                addr_handle: self.mapped_addr,
+            })
+        })
     }
 
     /// Ignores this incoming connection attempt, not sending any packet in response.
@@ -236,7 +243,7 @@ impl IntoFuture for Incoming {
     fn into_future(self) -> Self::IntoFuture {
         IncomingFuture(Box::pin(async move {
             let noq_conn = self.inner.into_future().await?;
-            let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+            let conn = conn_from_noq_conn(noq_conn, &self.ep, self.mapped_addr)?.await?;
             Ok(conn)
         }))
     }
@@ -248,6 +255,7 @@ impl IntoFuture for Incoming {
 pub struct RetryError {
     err: noq::RetryError,
     ep: Endpoint,
+    addr_handle: Option<MappedAddrEntry>,
 }
 
 impl RetryError {
@@ -256,6 +264,7 @@ impl RetryError {
         Incoming {
             inner: self.err.into_incoming(),
             ep: self.ep,
+            mapped_addr: self.addr_handle,
         }
     }
 }
@@ -317,6 +326,7 @@ pub enum AuthenticationError {
 fn conn_from_noq_conn(
     conn: noq::Connection,
     ep: &Endpoint,
+    mapped_addr: Option<MappedAddrEntry>,
 ) -> Result<
     impl Future<Output = Result<Connection, ConnectingError>> + Send + 'static,
     ConnectingError,
@@ -344,7 +354,9 @@ fn conn_from_noq_conn(
     );
 
     // Register this connection with the socket.
-    let fut = ep.inner.register_connection(info.endpoint_id, conn.clone());
+    let fut = ep
+        .inner
+        .register_connection(info.endpoint_id, conn.clone(), mapped_addr);
 
     // Check hooks
     let inner = ep.inner.clone();
@@ -442,6 +454,8 @@ pub struct Accepting {
     #[debug("{}", register_with_socket.as_ref().map(|_| "Some(RegisterWithSocketFut)").unwrap_or("None"))]
     register_with_socket: Option<RegisterWithSocketFut>,
     ep: Endpoint,
+    /// Keeps the mapped address this connection was received from alive.
+    addr_handle: Option<MappedAddrEntry>,
 }
 
 #[stack_error(add_meta, derive, from_sources)]
@@ -538,7 +552,7 @@ impl Connecting {
                     let noq_conn = noq_conn.clone();
                     async move {
                         let accepted = zrtt_accepted.await;
-                        let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+                        let conn = conn_from_noq_conn(noq_conn, &self.ep, None)?.await?;
                         Ok(match accepted {
                             true => ZeroRttStatus::Accepted(conn),
                             false => ZeroRttStatus::Rejected(conn),
@@ -580,7 +594,7 @@ impl Future for Connecting {
                 return fut.poll_unpin(cx).map_err(Into::into);
             } else {
                 let noq_conn = std::task::ready!(self.inner.poll_unpin(cx)?);
-                let fut = conn_from_noq_conn(noq_conn, &self.ep)?;
+                let fut = conn_from_noq_conn(noq_conn, &self.ep, None)?;
                 self.register_with_socket = Some(Box::pin(fut.err_into()));
             }
         }
@@ -588,11 +602,16 @@ impl Future for Connecting {
 }
 
 impl Accepting {
-    pub(crate) fn new(inner: noq::Connecting, ep: Endpoint) -> Self {
+    pub(crate) fn new(
+        inner: noq::Connecting,
+        ep: Endpoint,
+        addr_handle: Option<MappedAddrEntry>,
+    ) -> Self {
         Self {
             inner,
             ep,
             register_with_socket: None,
+            addr_handle,
         }
     }
 
@@ -639,7 +658,7 @@ impl Accepting {
                     .authenticated()
                     .await
                     .map_err(|source| e!(ConnectingError::ConnectionError { source }))?;
-                let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+                let conn = conn_from_noq_conn(noq_conn, &self.ep, self.addr_handle)?.await?;
                 Ok(conn)
             }
         });
@@ -683,7 +702,8 @@ impl Future for Accepting {
                 return fut.poll_unpin(cx).map_err(Into::into);
             } else {
                 let noq_conn = std::task::ready!(self.inner.poll_unpin(cx)?);
-                match conn_from_noq_conn(noq_conn, &self.ep) {
+                let addr_handle = self.addr_handle.take();
+                match conn_from_noq_conn(noq_conn, &self.ep, addr_handle) {
                     Err(err) => return Poll::Ready(Err(err)),
                     Ok(fut) => self.register_with_socket = Some(Box::pin(fut.err_into())),
                 };

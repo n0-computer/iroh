@@ -2167,7 +2167,9 @@ mod tests {
     use iroh_dns::endpoint_info::UserData;
     use iroh_relay::{RelayConfig, RelayQuicConfig, server::Access, tls::CaTlsConfig};
     use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
-    use n0_future::{BufferedStreamExt, StreamExt, future::now_or_never, stream, time};
+    use n0_future::{
+        BufferedStreamExt, StreamExt, future::now_or_never, stream, task::AbortOnDropHandle, time,
+    };
     use n0_tracing_test::traced_test;
     use n0_watcher::Watcher;
     use noq::PathStats;
@@ -2679,6 +2681,134 @@ mod tests {
             ConnectionError::ApplicationClosed(ApplicationClose { .. })
         ));
 
+        Ok(())
+    }
+
+    const FLOOD_SIZE: usize = 3 * 1024;
+
+    const FLOOD_MAX_RELAY_ADDRS: usize = 1024 + 16;
+
+    async fn setup_relay_only_endpoint(relay_map: RelayMap, seed: u64) -> Result<Endpoint> {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let ep = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::from_bytes(&rng.random()))
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .relay_mode(RelayMode::Custom(relay_map))
+            .clear_ip_transports()
+            .bind()
+            .await?;
+        ep.online().await;
+        Ok(ep)
+    }
+
+    async fn run_echo_server(ep: Endpoint) -> Result {
+        while let Some(incoming) = ep.accept().await {
+            let conn = incoming.await.anyerr()?;
+            tokio::spawn(async move {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let msg = recv.read_to_end(100).await.anyerr()?;
+                    send.write_all(&msg).await.anyerr()?;
+                    send.finish().anyerr()?;
+                }
+                n0_error::Ok(())
+            });
+        }
+        Ok(())
+    }
+
+    async fn echo(conn: &Connection, msg: &[u8]) -> Result {
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        send.write_all(msg).await.anyerr()?;
+        send.finish().anyerr()?;
+        let reply = recv.read_to_end(100).await.anyerr()?;
+        assert_eq!(reply, msg);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn relay_flood_keeps_established_connection() -> Result {
+        let (relay_map, relay_url, _relay_server) = run_relay_server().await?;
+        let server = setup_relay_only_endpoint(relay_map.clone(), 1).await?;
+        let client = setup_relay_only_endpoint(relay_map, 0).await?;
+        let _echo_server = AbortOnDropHandle::new(tokio::spawn(run_echo_server(server.clone())));
+
+        let conn = client.connect(server.addr(), TEST_ALPN).await?;
+        echo(&conn, b"before").await?;
+        server
+            .inner
+            .inject_forged_relay_datagrams(&relay_url, FLOOD_SIZE)
+            .await;
+        client
+            .inner
+            .inject_forged_relay_datagrams(&relay_url, FLOOD_SIZE)
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), echo(&conn, b"after"))
+            .await
+            .anyerr()??;
+
+        assert!(server.inner.relay_addrs_len() <= FLOOD_MAX_RELAY_ADDRS);
+        assert!(client.inner.relay_addrs_len() <= FLOOD_MAX_RELAY_ADDRS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn relay_flood_before_accept() -> Result {
+        let (relay_map, relay_url, _relay_server) = run_relay_server().await?;
+        let server = setup_relay_only_endpoint(relay_map.clone(), 1).await?;
+        let client = setup_relay_only_endpoint(relay_map, 0).await?;
+
+        let server_addr = server.addr();
+        let connect = AbortOnDropHandle::new(tokio::spawn(async move {
+            let conn = client.connect(server_addr, TEST_ALPN).await?;
+            echo(&conn, b"hello").await
+        }));
+        // Lets the client's Initial arrive and wait in the accept queue.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        server
+            .inner
+            .inject_forged_relay_datagrams(&relay_url, FLOOD_SIZE)
+            .await;
+        let _echo_server = AbortOnDropHandle::new(tokio::spawn(run_echo_server(server.clone())));
+
+        // The flood evicts the Initial's mapped address, so the handshake waits for a client
+        // retransmit to recreate it. Both sides back off exponentially.
+        tokio::time::timeout(Duration::from_secs(25), connect)
+            .await
+            .anyerr()?
+            .anyerr()??;
+        assert!(server.inner.relay_addrs_len() <= FLOOD_MAX_RELAY_ADDRS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn relay_flood_during_dial() -> Result {
+        let (relay_map, relay_url, _relay_server) = run_relay_server().await?;
+        let server = setup_relay_only_endpoint(relay_map.clone(), 1).await?;
+        let client = setup_relay_only_endpoint(relay_map, 0).await?;
+        let _echo_server = AbortOnDropHandle::new(tokio::spawn(run_echo_server(server.clone())));
+
+        let server_addr = server.addr();
+        let connect = AbortOnDropHandle::new(tokio::spawn({
+            let client = client.clone();
+            async move {
+                let conn = client.connect(server_addr, TEST_ALPN).await?;
+                echo(&conn, b"hello").await
+            }
+        }));
+        client
+            .inner
+            .inject_forged_relay_datagrams(&relay_url, FLOOD_SIZE)
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(10), connect)
+            .await
+            .anyerr()?
+            .anyerr()??;
+        assert!(client.inner.relay_addrs_len() <= FLOOD_MAX_RELAY_ADDRS);
         Ok(())
     }
 

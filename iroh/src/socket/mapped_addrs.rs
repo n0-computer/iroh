@@ -9,7 +9,7 @@ use std::{
     fmt,
     hash::Hash,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
 use iroh_base::{CustomAddr, EndpointId, RelayUrl};
@@ -17,6 +17,10 @@ use n0_error::{e, stack_error};
 use rand::Rng;
 use rustc_hash::FxHashMap;
 use tracing::{trace, warn};
+
+pub(crate) use self::recent_cache::RecentAddrs;
+
+mod recent_cache;
 
 /// The Prefix/L of all Unique Local Addresses.
 const ADDR_PREFIXL: u8 = 0xfd;
@@ -356,17 +360,19 @@ impl std::fmt::Display for CustomMappedAddr {
 /// Addresses are derived from the key with a secret random key, so they are stable for the
 /// lifetime of the map but unpredictable from the outside.
 ///
+/// An entry lives as long as a [`MappedAddrHandle`] to it exists.
+///
 /// The forward map uses the standard library's randomly seeded hasher because keys may be
 /// chosen by remotes whereas the reverse map uses `FxHashMap` because mapped addresses are
 /// unpredictable.
 #[derive(Debug, Clone)]
-pub(super) struct AddrMap<K, V> {
+pub(super) struct AddrMap<K: Eq + Hash, V: Eq + Hash> {
     secret: [u8; 32],
     inner: Arc<Mutex<AddrMapInner<K, V>>>,
 }
 
 // Manual impl because derive ends up requiring T: Default.
-impl<K, V> Default for AddrMap<K, V> {
+impl<K: Eq + Hash, V: Eq + Hash> Default for AddrMap<K, V> {
     fn default() -> Self {
         let mut secret = [0u8; 32];
         rand::rng().fill_bytes(&mut secret);
@@ -382,29 +388,46 @@ where
     K: MappedAddrKey + Eq + Hash + Clone + fmt::Debug,
     V: MappedAddr + Eq + Hash + Copy + fmt::Debug,
 {
-    /// Returns the [`MappedAddr`] for `key`, inserting it if needed.
+    /// Returns a handle to the entry for `key`, inserting it if needed.
     ///
     /// Returns `None` if the address derived for `key` already belongs to another key.
-    pub(super) fn get(&self, key: &K) -> Option<V> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(addr) = inner.addrs.get(key) {
-            return Some(*addr);
+    pub(super) fn get(&self, key: &K) -> Option<MappedAddrHandle<K, V>> {
+        let mut inner = lock(&self.inner);
+        if let Some(entry) = inner.addrs.get(key).and_then(Weak::upgrade) {
+            return Some(MappedAddrHandle(entry));
         }
         let addr = self.derive_addr(key);
-        if let Some(other) = inner.lookup.get(&addr) {
-            warn!(?addr, ?key, ?other, "mapped address collision");
+        if let Some(other) = inner.lookup.get(&addr).and_then(Weak::upgrade) {
+            warn!(?addr, ?key, other = ?other.key, "mapped address collision");
             return None;
         }
-        inner.addrs.insert(key.clone(), addr);
-        inner.lookup.insert(addr, key.clone());
+        let entry = Arc::new(Entry {
+            key: key.clone(),
+            addr,
+            map: Arc::downgrade(&self.inner),
+        });
+        inner.addrs.insert(key.clone(), Arc::downgrade(&entry));
+        inner.lookup.insert(addr, Arc::downgrade(&entry));
         trace!(?addr, ?key, "inserted new addr");
-        Some(addr)
+        Some(MappedAddrHandle(entry))
     }
 
-    /// Performs the reverse lookup.
-    pub(super) fn lookup(&self, addr: &V) -> Option<K> {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.lookup.get(addr).cloned()
+    /// Returns a handle to the entry for `addr`, if one exists.
+    pub(super) fn lookup(&self, addr: &V) -> Option<MappedAddrHandle<K, V>> {
+        let inner = lock(&self.inner);
+        let entry = inner.lookup.get(addr).and_then(Weak::upgrade)?;
+        Some(MappedAddrHandle(entry))
+    }
+
+    /// Returns the key for `addr`, if an entry exists.
+    pub(super) fn lookup_key(&self, addr: &V) -> Option<K> {
+        self.lookup(addr).map(|handle| handle.key().clone())
+    }
+
+    /// Returns the number of entries.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        lock(&self.inner).addrs.len()
     }
 
     /// Derives a new addr for the key.
@@ -428,19 +451,108 @@ where
 }
 
 #[derive(Debug)]
-struct AddrMapInner<K, V> {
-    addrs: HashMap<K, V>,
-    lookup: FxHashMap<V, K>,
+struct AddrMapInner<K: Eq + Hash, V: Eq + Hash> {
+    addrs: HashMap<K, Weak<Entry<K, V>>>,
+    lookup: FxHashMap<V, Weak<Entry<K, V>>>,
 }
 
 // Manual impl because derive ends up requiring T: Default.
-impl<K, V> Default for AddrMapInner<K, V> {
+impl<K: Eq + Hash, V: Eq + Hash> Default for AddrMapInner<K, V> {
     fn default() -> Self {
         Self {
             addrs: Default::default(),
             lookup: Default::default(),
         }
     }
+}
+
+/// A reference keeping an [`AddrMap`] entry alive.
+///
+/// The entry is removed from the map when the last handle is dropped.
+pub(crate) struct MappedAddrHandle<K: Eq + Hash, V: Eq + Hash>(Arc<Entry<K, V>>);
+
+impl<K: Eq + Hash, V: Eq + Hash + fmt::Debug> fmt::Debug for MappedAddrHandle<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MappedAddrHandle")
+            .field(&self.0.addr)
+            .finish()
+    }
+}
+
+impl<K: Eq + Hash, V: Eq + Hash> Clone for MappedAddrHandle<K, V> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K: Eq + Hash, V: Eq + Hash + Copy> MappedAddrHandle<K, V> {
+    /// Returns the key of the entry.
+    pub(crate) fn key(&self) -> &K {
+        &self.0.key
+    }
+
+    /// Returns the mapped address of the entry.
+    pub(crate) fn addr(&self) -> V {
+        self.0.addr
+    }
+}
+
+/// A handle to a [`RelayMappedAddr`] entry.
+pub(crate) type RelayAddrHandle = MappedAddrHandle<(RelayUrl, EndpointId), RelayMappedAddr>;
+
+/// A handle to a [`CustomMappedAddr`] entry.
+pub(crate) type CustomAddrHandle = MappedAddrHandle<CustomAddr, CustomMappedAddr>;
+
+/// A handle to an [`EndpointIdMappedAddr`] entry.
+pub(crate) type EndpointIdAddrHandle = MappedAddrHandle<EndpointId, EndpointIdMappedAddr>;
+
+/// A handle to a mapped address entry.
+///
+/// Once this handle is dropped it is removed again from the address map. So it must be kept
+/// alive for the duration the entry is expected to stay in the map.
+#[derive(Debug, Clone)]
+pub(crate) enum MappedAddrEntry {
+    /// A relay entry.
+    Relay(RelayAddrHandle),
+    /// A custom transport entry.
+    Custom(#[allow(dead_code, reason = "only kept alive")] CustomAddrHandle),
+}
+
+#[derive(Debug)]
+struct Entry<K: Eq + Hash, V: Eq + Hash> {
+    key: K,
+    addr: V,
+    map: Weak<Mutex<AddrMapInner<K, V>>>,
+}
+
+impl<K: Eq + Hash, V: Eq + Hash> Drop for Entry<K, V> {
+    fn drop(&mut self) {
+        let Some(map) = self.map.upgrade() else {
+            return;
+        };
+        let mut inner = lock(&map);
+        // `get` may have replaced this entry with a new one for the same key while this
+        // drop waited for the lock.
+        let this: *const Self = self;
+        if inner
+            .addrs
+            .get(&self.key)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), this))
+        {
+            inner.addrs.remove(&self.key);
+        }
+        if inner
+            .lookup
+            .get(&self.addr)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), this))
+        {
+            inner.lookup.remove(&self.addr);
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -464,24 +576,60 @@ mod tests {
     #[test]
     fn test_get_is_deterministic() {
         let map = AddrMap::<_, RelayMappedAddr>::default();
-        let addr = map.get(&relay_key(1)).unwrap();
-        assert_eq!(map.get(&relay_key(1)), Some(addr));
-        assert_ne!(map.get(&relay_key(2)), Some(addr));
-        assert_eq!(map.lookup(&addr), Some(relay_key(1)));
+        let handle = map.get(&relay_key(1)).unwrap();
+        assert_eq!(map.get(&relay_key(1)).unwrap().addr(), handle.addr());
+        assert_ne!(map.get(&relay_key(2)).unwrap().addr(), handle.addr());
+        assert_eq!(map.lookup_key(&handle.addr()), Some(relay_key(1)));
     }
 
     #[test]
     fn test_get_differs_between_maps() {
         let a = AddrMap::<_, RelayMappedAddr>::default();
         let b = AddrMap::<_, RelayMappedAddr>::default();
-        assert_ne!(a.get(&relay_key(1)), b.get(&relay_key(1)));
+        assert_ne!(
+            a.get(&relay_key(1)).unwrap().addr(),
+            b.get(&relay_key(1)).unwrap().addr()
+        );
     }
 
     #[test]
     fn test_get_refuses_collision() {
         let map = AddrMap::<_, CustomMappedAddr>::default();
-        let addr = map.get(&CollidingKey(1)).unwrap();
-        assert_eq!(map.get(&CollidingKey(2)), None);
-        assert_eq!(map.lookup(&addr), Some(CollidingKey(1)));
+        let handle = map.get(&CollidingKey(1)).unwrap();
+        assert!(map.get(&CollidingKey(2)).is_none());
+        assert_eq!(map.lookup_key(&handle.addr()), Some(CollidingKey(1)));
+    }
+
+    #[test]
+    fn test_get_after_drop_reuses_collided_addr() {
+        let map = AddrMap::<_, CustomMappedAddr>::default();
+        let addr = map.get(&CollidingKey(1)).unwrap().addr();
+        let handle = map.get(&CollidingKey(2)).unwrap();
+        assert_eq!(handle.addr(), addr);
+    }
+
+    #[test]
+    fn test_drop_last_handle_removes_entry() {
+        let map = AddrMap::<_, RelayMappedAddr>::default();
+        let handle = map.get(&relay_key(1)).unwrap();
+        let clone = handle.clone();
+        let addr = handle.addr();
+        drop(handle);
+        assert_eq!(map.len(), 1);
+        drop(clone);
+        assert_eq!(map.len(), 0);
+        assert!(map.lookup(&addr).is_none());
+    }
+
+    #[test]
+    fn test_drop_keeps_recreated_entry() {
+        let map = AddrMap::<_, RelayMappedAddr>::default();
+        let old = map.get(&relay_key(1)).unwrap();
+        let entry = Arc::into_inner(old.0).unwrap();
+        // The old entry is dead but its drop has not run yet, as when it waits for the lock.
+        let new = map.get(&relay_key(1)).unwrap();
+        drop(entry);
+        assert_eq!(map.lookup_key(&new.addr()), Some(relay_key(1)));
+        assert_eq!(map.len(), 1);
     }
 }

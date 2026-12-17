@@ -96,6 +96,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// This value is set to 3 times the QUIC initial Probe Timeout (PTO).
 const UNDELIVERABLE_DATAGRAM_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Maximum number of endpoints tracked as present on a relay.
+///
+/// Relays choose the source endpoints, and this set only biases relay selection, so
+/// endpoints past the limit are not tracked.
+const MAX_ENDPOINTS_PRESENT: usize = 4096;
+
 /// Timeout for closing the relay connection gracefully.
 ///
 /// Must stay below the time the [`RelayActor`] waits for its [`ActiveRelayActor`]s to shut down.
@@ -780,7 +786,9 @@ impl ActiveRelayActor {
                 {
                     // Avoid map lookup with high throughput single peer.
                     state.last_packet_src = Some(remote_endpoint_id);
-                    state.endpoints_present.insert(remote_endpoint_id);
+                    if state.endpoints_present.len() < MAX_ENDPOINTS_PRESENT {
+                        state.endpoints_present.insert(remote_endpoint_id);
+                    }
                 }
 
                 if let Err(err) = self.relay_datagrams_recv.try_send(RelayRecvDatagram {
