@@ -1065,7 +1065,9 @@ impl State {
             return;
         }
 
-        let mapped_4tuple = self.mapped_addrs.to_mapped_tuple(open_4tuple);
+        let Some(mapped_4tuple) = self.mapped_addrs.to_mapped_tuple(open_4tuple) else {
+            return;
+        };
         let path_status = self.path_status_for_addr(open_4tuple);
 
         let fut = conn.open_path_ensure(mapped_4tuple, path_status);

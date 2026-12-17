@@ -1458,6 +1458,7 @@ mod tests {
                 .mapped_addrs
                 .relay_addrs
                 .get(&(relay_url, endpoint.id()))
+                .expect("no collision")
                 .private_socket_addr(),
             ecn: None,
             contents: b"datagram",

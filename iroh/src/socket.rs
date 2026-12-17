@@ -641,23 +641,31 @@ impl Socket {
                         .recv_data_relay
                         .inc_by(noq_meta.len as _);
 
-                    // Fill in the correct mapped address
-                    let mapped_addr = self
+                    match self
                         .mapped_addrs
                         .relay_addrs
-                        .get(&(src_url.clone(), *src_node));
-                    noq_meta.addr = mapped_addr.private_socket_addr();
+                        .get(&(src_url.clone(), *src_node))
+                    {
+                        Some(mapped_addr) => noq_meta.addr = mapped_addr.private_socket_addr(),
+                        // Noq skips empty datagrams.
+                        None => noq_meta.len = 0,
+                    }
                 }
                 transports::Addr::Custom(remote) => {
                     self.metrics
                         .socket
                         .recv_data_custom
                         .inc_by(noq_meta.len as _);
-                    // Fill in the correct mapped address
-                    let mapped_addr = self.mapped_addrs.custom_addrs.get(remote);
+                    let Some(mapped_addr) = self.mapped_addrs.custom_addrs.get(remote) else {
+                        noq_meta.len = 0;
+                        continue;
+                    };
                     noq_meta.addr = mapped_addr.private_socket_addr();
                     if let Some(local) = recv_info.local() {
-                        let local_mapped = self.mapped_addrs.custom_addrs.get(local);
+                        let Some(local_mapped) = self.mapped_addrs.custom_addrs.get(local) else {
+                            noq_meta.len = 0;
+                            continue;
+                        };
                         noq_meta.dst_ip = Some(local_mapped.private_socket_addr().ip());
                     }
                 }
@@ -1334,7 +1342,11 @@ impl EndpointInner {
             .ok();
         let reply = rx.await.map_err(|_| RemoteStateActorStoppedError::new())?;
         match reply {
-            Ok(()) => Ok(Ok(self.mapped_addrs.endpoint_addrs.get(&remote_id))),
+            Ok(()) => match self.mapped_addrs.endpoint_addrs.get(&remote_id) {
+                Some(mapped_addr) => Ok(Ok(mapped_addr)),
+                // A mapped address collision is as unexpected as a stopped actor.
+                None => Err(RemoteStateActorStoppedError::new()),
+            },
             Err(err) => Ok(Err(err)),
         }
     }
@@ -2708,7 +2720,7 @@ mod tests {
         let sock_1 = socket_ep(secret_key_1.clone()).await.unwrap();
 
         // Generate an address not present in the RemoteMap.
-        let bad_addr = EndpointIdMappedAddr::generate();
+        let bad_addr = EndpointIdMappedAddr::from_interface_id(rand::random());
 
         // 500ms is rather fast here.  Running this locally it should always be the correct
         // timeout.  If this is too slow however the test will not become flaky as we are

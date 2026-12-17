@@ -102,27 +102,30 @@ impl MappedAddrs {
     }
 
     /// Converts a [`transports::FourTuple`] to a mapped-IP 4-tuple.
-    pub(crate) fn to_mapped_tuple(&self, four_tuple: &transports::FourTuple) -> noq::FourTuple {
+    ///
+    /// Returns `None` if a mapped address collides with another key's.
+    pub(crate) fn to_mapped_tuple(
+        &self,
+        four_tuple: &transports::FourTuple,
+    ) -> Option<noq::FourTuple> {
         let (remote, local) = match four_tuple {
             transports::FourTuple::Ip { remote, local } => (*remote, *local),
             transports::FourTuple::Relay { url, endpoint_id } => (
                 self.relay_addrs
-                    .get(&(url.clone(), *endpoint_id))
+                    .get(&(url.clone(), *endpoint_id))?
                     .private_socket_addr(),
                 None,
             ),
             transports::FourTuple::Custom { remote, local } => {
-                let remote = self.custom_addrs.get(remote).private_socket_addr();
-                let local = local.as_ref().map(|custom_addr| {
-                    self.custom_addrs
-                        .get(custom_addr)
-                        .private_socket_addr()
-                        .ip()
-                });
+                let remote = self.custom_addrs.get(remote)?.private_socket_addr();
+                let local = match local {
+                    Some(local) => Some(self.custom_addrs.get(local)?.private_socket_addr().ip()),
+                    None => None,
+                };
                 (remote, local)
             }
         };
-        noq::FourTuple::new(remote, local)
+        Some(noq::FourTuple::new(remote, local))
     }
 }
 

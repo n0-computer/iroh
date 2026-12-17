@@ -9,19 +9,23 @@ use std::{
     fmt,
     hash::Hash,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
+use iroh_base::{CustomAddr, EndpointId, RelayUrl};
 use n0_error::{e, stack_error};
 use rand::Rng;
 use rustc_hash::FxHashMap;
-use tracing::trace;
+use tracing::{trace, warn};
 
 /// The Prefix/L of all Unique Local Addresses.
 const ADDR_PREFIXL: u8 = 0xfd;
 
 /// The Global ID used in n0's Unique Local Addresses.
 const ADDR_GLOBAL_ID: [u8; 5] = [0x15, 0x07, 0x0a, 0x51, 0x0b];
+
+/// The domain separator for deriving mapped addresses.
+const ADDR_DOMAIN: &[u8] = b"iroh mapped addr v1";
 
 /// The Subnet ID for [`RelayMappedAddr]: fd15:70a:510b:1::/64.
 const RELAY_MAPPED_SUBNET: [u8; 2] = [0x00, 0x01];
@@ -58,12 +62,12 @@ const MAPPED_PORT: u16 = 12345;
 /// Generic mapped address.
 ///
 /// Allows implementing [`AddrMap`].
-pub(crate) trait MappedAddr {
-    /// Generates a new mapped address in the IPv6 Unique Local Address space.
-    ///
-    /// The host bits are random so a remote peer cannot guess one of our live mapped
-    /// addresses (uniqueness is ensured by [`AddrMap::get`]).
-    fn generate() -> Self;
+pub(crate) trait MappedAddr: Sized {
+    /// The subnet ID of this address type.
+    const SUBNET: [u8; 2];
+
+    /// Wraps an address in [`Self::SUBNET`] without checking it.
+    fn from_ipv6(addr: Ipv6Addr) -> Self;
 
     /// Returns a consistent [`SocketAddr`] for the mapped addr.
     ///
@@ -71,6 +75,63 @@ pub(crate) trait MappedAddr {
     /// consistent port number, since the port does not play a role in the addressing.  This
     /// socket address is only to be used to pass into Noq.
     fn private_socket_addr(&self) -> SocketAddr;
+
+    /// Returns the address in [`Self::SUBNET`] with the given interface ID.
+    fn from_interface_id(interface_id: [u8; 8]) -> Self {
+        let [g0, g1, g2, g3, g4] = ADDR_GLOBAL_ID;
+        let [s0, s1] = Self::SUBNET;
+        let [i0, i1, i2, i3, i4, i5, i6, i7] = interface_id;
+        Self::from_ipv6(Ipv6Addr::from([
+            ADDR_PREFIXL,
+            g0,
+            g1,
+            g2,
+            g3,
+            g4,
+            s0,
+            s1,
+            i0,
+            i1,
+            i2,
+            i3,
+            i4,
+            i5,
+            i6,
+            i7,
+        ]))
+    }
+}
+
+/// A key of an [`AddrMap`].
+pub(crate) trait MappedAddrKey {
+    /// Feeds an unambiguous encoding of the key to `hasher`.
+    ///
+    /// Equal keys must feed equal bytes.
+    fn hash_into(&self, hasher: &mut blake3::Hasher);
+}
+
+impl MappedAddrKey for EndpointId {
+    fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(self.as_bytes());
+    }
+}
+
+impl MappedAddrKey for (RelayUrl, EndpointId) {
+    fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        // `RelayUrl` equality compares the serialized URL.
+        let url = self.0.as_str().as_bytes();
+        hasher.update(&(url.len() as u64).to_le_bytes());
+        hasher.update(url);
+        hasher.update(self.1.as_bytes());
+    }
+}
+
+impl MappedAddrKey for CustomAddr {
+    fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&self.id().to_le_bytes());
+        hasher.update(&(self.data().len() as u64).to_le_bytes());
+        hasher.update(self.data());
+    }
 }
 
 /// An enum encompassing all the mapped and unmapped addresses.
@@ -131,17 +192,10 @@ impl From<SocketAddr> for MultipathMappedAddr {
 pub(crate) struct EndpointIdMappedAddr(Ipv6Addr);
 
 impl MappedAddr for EndpointIdMappedAddr {
-    /// Generates a globally unique fake UDP address.
-    ///
-    /// This generates and IPv6 Unique Local Address according to RFC 4193.
-    fn generate() -> Self {
-        let mut addr = [0u8; 16];
-        addr[0] = ADDR_PREFIXL;
-        addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
-        addr[6..8].copy_from_slice(&ENDPOINT_ID_SUBNET);
-        rand::rng().fill_bytes(&mut addr[8..16]);
+    const SUBNET: [u8; 2] = ENDPOINT_ID_SUBNET;
 
-        Self(Ipv6Addr::from(addr))
+    fn from_ipv6(addr: Ipv6Addr) -> Self {
+        Self(addr)
     }
 
     /// Returns a consistent [`SocketAddr`] for the [`EndpointIdMappedAddr`].
@@ -191,18 +245,10 @@ pub(crate) struct EndpointIdMappedAddrError;
 pub(crate) struct RelayMappedAddr(Ipv6Addr);
 
 impl MappedAddr for RelayMappedAddr {
-    /// Generates a globally unique fake UDP address.
-    ///
-    /// This generates a new IPv6 address in the Unique Local Address range (RFC 4193)
-    /// which is recognised by iroh as an IP mapped address.
-    fn generate() -> Self {
-        let mut addr = [0u8; 16];
-        addr[0] = ADDR_PREFIXL;
-        addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
-        addr[6..8].copy_from_slice(&RELAY_MAPPED_SUBNET);
-        rand::rng().fill_bytes(&mut addr[8..16]);
+    const SUBNET: [u8; 2] = RELAY_MAPPED_SUBNET;
 
-        Self(Ipv6Addr::from(addr))
+    fn from_ipv6(addr: Ipv6Addr) -> Self {
+        Self(addr)
     }
 
     /// Returns a consistent [`SocketAddr`] for the [`RelayMappedAddr`].
@@ -251,18 +297,10 @@ impl std::fmt::Display for RelayMappedAddr {
 pub(crate) struct CustomMappedAddr(Ipv6Addr);
 
 impl MappedAddr for CustomMappedAddr {
-    /// Generates a globally unique fake UDP address.
-    ///
-    /// This generates a new IPv6 address in the Unique Local Address range (RFC 4193)
-    /// which is recognised by iroh as an IP mapped address.
-    fn generate() -> Self {
-        let mut addr = [0u8; 16];
-        addr[0] = ADDR_PREFIXL;
-        addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
-        addr[6..8].copy_from_slice(&CUSTOM_MAPPED_SUBNET);
-        rand::rng().fill_bytes(&mut addr[8..16]);
+    const SUBNET: [u8; 2] = CUSTOM_MAPPED_SUBNET;
 
-        Self(Ipv6Addr::from(addr))
+    fn from_ipv6(addr: Ipv6Addr) -> Self {
+        Self(addr)
     }
 
     /// Returns a consistent [`SocketAddr`] for the [`CustomMappedAddr`].
@@ -315,18 +353,25 @@ impl std::fmt::Display for CustomMappedAddr {
 
 /// A bi-directional map between a key and a [`MappedAddr`].
 ///
+/// Addresses are derived from the key with a secret random key, so they are stable for the
+/// lifetime of the map but unpredictable from the outside.
+///
 /// The forward map uses the standard library's randomly seeded hasher because keys may be
 /// chosen by remotes whereas the reverse map uses `FxHashMap` because mapped addresses are
-/// generated locally at random.
+/// unpredictable.
 #[derive(Debug, Clone)]
 pub(super) struct AddrMap<K, V> {
-    inner: Arc<std::sync::Mutex<AddrMapInner<K, V>>>,
+    secret: [u8; 32],
+    inner: Arc<Mutex<AddrMapInner<K, V>>>,
 }
 
 // Manual impl because derive ends up requiring T: Default.
 impl<K, V> Default for AddrMap<K, V> {
     fn default() -> Self {
+        let mut secret = [0u8; 32];
+        rand::rng().fill_bytes(&mut secret);
         Self {
+            secret,
             inner: Default::default(),
         }
     }
@@ -334,33 +379,51 @@ impl<K, V> Default for AddrMap<K, V> {
 
 impl<K, V> AddrMap<K, V>
 where
-    K: Eq + Hash + Clone + fmt::Debug,
+    K: MappedAddrKey + Eq + Hash + Clone + fmt::Debug,
     V: MappedAddr + Eq + Hash + Copy + fmt::Debug,
 {
-    /// Returns the [`MappedAddr`], generating one if needed.
-    pub(super) fn get(&self, key: &K) -> V {
-        let mut inner = self.inner.lock().expect("poisoned");
-        match inner.addrs.get(key) {
-            Some(addr) => *addr,
-            None => {
-                let addr = loop {
-                    let candidate = V::generate();
-                    if !inner.lookup.contains_key(&candidate) {
-                        break candidate;
-                    }
-                };
-                inner.addrs.insert(key.clone(), addr);
-                inner.lookup.insert(addr, key.clone());
-                trace!(?addr, ?key, "generated new addr");
-                addr
-            }
+    /// Returns the [`MappedAddr`] for `key`, inserting it if needed.
+    ///
+    /// Returns `None` if the address derived for `key` already belongs to another key.
+    pub(super) fn get(&self, key: &K) -> Option<V> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(addr) = inner.addrs.get(key) {
+            return Some(*addr);
         }
+        let addr = self.derive_addr(key);
+        if let Some(other) = inner.lookup.get(&addr) {
+            warn!(?addr, ?key, ?other, "mapped address collision");
+            return None;
+        }
+        inner.addrs.insert(key.clone(), addr);
+        inner.lookup.insert(addr, key.clone());
+        trace!(?addr, ?key, "inserted new addr");
+        Some(addr)
     }
 
     /// Performs the reverse lookup.
     pub(super) fn lookup(&self, addr: &V) -> Option<K> {
-        let inner = self.inner.lock().expect("poisoned");
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.lookup.get(addr).cloned()
+    }
+
+    /// Derives a new addr for the key.
+    ///
+    /// Addresses need to be derived from the key in a reproducible way, so that some
+    /// stateless QUIC operations like Retry packets can remain stateless: we can forget
+    /// about the mapped address once responded and the next packet from that source will
+    /// get the same address.
+    ///
+    /// Only the local part of the IPv6 address is derived like this, it semantically
+    /// `BLAKE3-keyed(secret, "iroh mapped addr v1" || subnet || encode(key))[0..8]`.
+    fn derive_addr(&self, key: &K) -> V {
+        let mut hasher = blake3::Hasher::new_keyed(&self.secret);
+        hasher.update(ADDR_DOMAIN);
+        hasher.update(&V::SUBNET);
+        key.hash_into(&mut hasher);
+        let mut interface_id = [0u8; 8];
+        hasher.finalize_xof().fill(&mut interface_id);
+        V::from_interface_id(interface_id)
     }
 }
 
@@ -377,5 +440,48 @@ impl<K, V> Default for AddrMapInner<K, V> {
             addrs: Default::default(),
             lookup: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh_base::SecretKey;
+
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct CollidingKey(u8);
+
+    impl MappedAddrKey for CollidingKey {
+        fn hash_into(&self, _hasher: &mut blake3::Hasher) {}
+    }
+
+    fn relay_key(n: u8) -> (RelayUrl, EndpointId) {
+        let url: RelayUrl = "https://relay.example".parse().expect("valid url");
+        (url, SecretKey::from_bytes(&[n; 32]).public())
+    }
+
+    #[test]
+    fn test_get_is_deterministic() {
+        let map = AddrMap::<_, RelayMappedAddr>::default();
+        let addr = map.get(&relay_key(1)).unwrap();
+        assert_eq!(map.get(&relay_key(1)), Some(addr));
+        assert_ne!(map.get(&relay_key(2)), Some(addr));
+        assert_eq!(map.lookup(&addr), Some(relay_key(1)));
+    }
+
+    #[test]
+    fn test_get_differs_between_maps() {
+        let a = AddrMap::<_, RelayMappedAddr>::default();
+        let b = AddrMap::<_, RelayMappedAddr>::default();
+        assert_ne!(a.get(&relay_key(1)), b.get(&relay_key(1)));
+    }
+
+    #[test]
+    fn test_get_refuses_collision() {
+        let map = AddrMap::<_, CustomMappedAddr>::default();
+        let addr = map.get(&CollidingKey(1)).unwrap();
+        assert_eq!(map.get(&CollidingKey(2)), None);
+        assert_eq!(map.lookup(&addr), Some(CollidingKey(1)));
     }
 }
