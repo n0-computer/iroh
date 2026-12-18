@@ -1460,7 +1460,6 @@ mod tests {
         use crate::{
             RelayMode,
             endpoint::{Endpoint, presets},
-            socket::mapped_addrs::MappedAddr,
         };
 
         let endpoint = Endpoint::builder(presets::Minimal)

@@ -75,7 +75,6 @@ use crate::{
     socket::{
         self, EndpointInner, RemoteStateActorStoppedError, StaticConfig,
         biased_rtt_path_selector::BiasedRttPathSelector,
-        mapped_addrs::MappedAddr,
         remote_map::PathSelector,
         transports::{RelayConnectionFailure, RelayConnectionState},
     },

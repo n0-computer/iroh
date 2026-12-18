@@ -8,6 +8,7 @@ use std::{
     collections::HashMap,
     fmt,
     hash::Hash,
+    marker::PhantomData,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
@@ -30,15 +31,6 @@ const ADDR_GLOBAL_ID: [u8; 5] = [0x15, 0x07, 0x0a, 0x51, 0x0b];
 
 /// The domain separator for deriving mapped addresses.
 const ADDR_DOMAIN: &[u8] = b"iroh mapped addr v1";
-
-/// The Subnet ID for [`RelayMappedAddr]: fd15:70a:510b:1::/64.
-const RELAY_MAPPED_SUBNET: [u8; 2] = [0x00, 0x01];
-
-/// The Subnet ID for [`CustomMappedAddr`]: fd15:70a:510b:3::/64.
-const CUSTOM_MAPPED_SUBNET: [u8; 2] = [0x00, 0x03];
-
-/// The Subnet ID for [`EndpointIdMappedAddr`]: fd15:70a:510b::/64.
-const ENDPOINT_ID_SUBNET: [u8; 2] = [0x00, 0x00];
 
 /// A default fake addr, using the maximum addr that the internal fake addrs could be using.
 pub(crate) const DEFAULT_FAKE_ADDR: SocketAddrV6 = SocketAddrV6::new(
@@ -63,29 +55,52 @@ pub(crate) const DEFAULT_FAKE_ADDR: SocketAddrV6 = SocketAddrV6::new(
 /// involve ports, so we use a dummy fixed port when creating socket addresses.
 const MAPPED_PORT: u16 = 12345;
 
-/// Generic mapped address.
-///
-/// Allows implementing [`AddrMap`].
-pub(crate) trait MappedAddr: Sized {
-    /// The subnet ID of this address type.
+/// A subnet of n0's Unique Local Address range, one per kind of [`MappedAddr`].
+pub(crate) trait Subnet: Copy + Ord + Hash {
+    /// The subnet ID.
     const SUBNET: [u8; 2];
+    /// The name of the address type, used in [`fmt::Debug`] and [`fmt::Display`].
+    const NAME: &'static str;
+}
 
-    /// Wraps an address in [`Self::SUBNET`] without checking it.
-    fn from_ipv6(addr: Ipv6Addr) -> Self;
+/// The subnet fd15:70a:510b::/64 of [`EndpointIdMappedAddr`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum EndpointIdSubnet {}
 
-    /// Returns a consistent [`SocketAddr`] for the mapped addr.
-    ///
-    /// This socket address does not have a routable IP address.  It uses a fake but
-    /// consistent port number, since the port does not play a role in the addressing.  This
-    /// socket address is only to be used to pass into Noq.
-    fn private_socket_addr(&self) -> SocketAddr;
+impl Subnet for EndpointIdSubnet {
+    const SUBNET: [u8; 2] = [0x00, 0x00];
+    const NAME: &'static str = "EndpointIdMappedAddr";
+}
 
-    /// Returns the address in [`Self::SUBNET`] with the given interface ID.
-    fn from_interface_id(interface_id: [u8; 8]) -> Self {
+/// The subnet fd15:70a:510b:1::/64 of [`RelayMappedAddr`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum RelaySubnet {}
+
+impl Subnet for RelaySubnet {
+    const SUBNET: [u8; 2] = [0x00, 0x01];
+    const NAME: &'static str = "RelayMappedAddr";
+}
+
+/// The subnet fd15:70a:510b:3::/64 of [`CustomMappedAddr`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum CustomSubnet {}
+
+impl Subnet for CustomSubnet {
+    const SUBNET: [u8; 2] = [0x00, 0x03];
+    const NAME: &'static str = "CustomMappedAddr";
+}
+
+/// An IPv6 Unique Local Address in the subnet `S`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct MappedAddr<S: Subnet>(Ipv6Addr, PhantomData<S>);
+
+impl<S: Subnet> MappedAddr<S> {
+    /// Returns the address in `S` with the given interface ID.
+    pub(crate) fn from_interface_id(interface_id: [u8; 8]) -> Self {
         let [g0, g1, g2, g3, g4] = ADDR_GLOBAL_ID;
-        let [s0, s1] = Self::SUBNET;
+        let [s0, s1] = S::SUBNET;
         let [i0, i1, i2, i3, i4, i5, i6, i7] = interface_id;
-        Self::from_ipv6(Ipv6Addr::from([
+        let addr = Ipv6Addr::from([
             ADDR_PREFIXL,
             g0,
             g1,
@@ -102,9 +117,90 @@ pub(crate) trait MappedAddr: Sized {
             i5,
             i6,
             i7,
-        ]))
+        ]);
+        Self(addr, PhantomData)
+    }
+
+    /// Returns a consistent [`SocketAddr`] for the mapped addr.
+    ///
+    /// This socket address does not have a routable IP address.  It uses a fake but
+    /// consistent port number, since the port does not play a role in the addressing.  This
+    /// socket address is only to be used to pass into Noq.
+    pub(crate) fn private_socket_addr(&self) -> SocketAddr {
+        SocketAddr::new(IpAddr::from(self.0), MAPPED_PORT)
     }
 }
+
+impl<S: Subnet> fmt::Debug for MappedAddr<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({})", S::NAME, self.0)
+    }
+}
+
+impl<S: Subnet> fmt::Display for MappedAddr<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({})", S::NAME, self.0)
+    }
+}
+
+impl<S: Subnet> TryFrom<Ipv6Addr> for MappedAddr<S> {
+    type Error = MappedAddrError;
+
+    fn try_from(value: Ipv6Addr) -> Result<Self, Self::Error> {
+        let [prefix, g0, g1, g2, g3, g4, s0, s1, ..] = value.octets();
+        if prefix == ADDR_PREFIXL && [g0, g1, g2, g3, g4] == ADDR_GLOBAL_ID && [s0, s1] == S::SUBNET
+        {
+            return Ok(Self(value, PhantomData));
+        }
+        Err(e!(MappedAddrError))
+    }
+}
+
+impl<S: Subnet> TryFrom<IpAddr> for MappedAddr<S> {
+    type Error = MappedAddrError;
+
+    fn try_from(value: IpAddr) -> Result<Self, Self::Error> {
+        match value {
+            IpAddr::V4(_) => Err(e!(MappedAddrError)),
+            IpAddr::V6(addr) => addr.try_into(),
+        }
+    }
+}
+
+/// Can occur when converting an IP address to a [`MappedAddr`].
+#[stack_error(derive, add_meta)]
+#[error("Failed to convert")]
+pub(crate) struct MappedAddrError;
+
+/// An address used to address a endpoint on any or all paths.
+///
+/// This is only used for initially connecting to a remote endpoint.  We instruct Noq to
+/// send to this address, and duplicate all packets for this address to send on all paths we
+/// might want to send the initial on:
+///
+/// - If this the first connection to the remote endpoint we don't know which path will work
+///   and send to all of them.
+///
+/// - If there already is an active connection to this endpoint we now which path to use.
+///
+/// In our QUIC-facing socket APIs like [`noq::AsyncUdpSocket`] it comes in as the inner
+/// [`Ipv6Addr`], in those interfaces we have to be careful to do the conversion to this type.
+pub(crate) type EndpointIdMappedAddr = MappedAddr<EndpointIdSubnet>;
+
+/// An Ipv6 ULA address, identifying a relay path for a [`crate::EndpointId`].
+///
+/// Since iroh endpoint are reachable via a relay server we have a network path indicated by
+/// the `(EndpointId, RelayUrl)`.  However Noq can only handle socket addresses, so we use
+/// IPv6 addresses in a private IPv6 Unique Local Address range, which map to a unique
+/// `(EndointId, RelayUrl)` pair.
+pub(crate) type RelayMappedAddr = MappedAddr<RelaySubnet>;
+
+/// An Ipv6 ULA address, identifying a custom transport path.
+///
+/// Custom transports allow user-defined transport mechanisms. However Noq can only handle
+/// socket addresses, so we use IPv6 addresses in a private IPv6 Unique Local Address range,
+/// which map to a unique [`iroh_base::CustomAddr`].
+pub(crate) type CustomMappedAddr = MappedAddr<CustomSubnet>;
 
 /// A key of an [`AddrMap`].
 pub(crate) trait MappedAddrKey {
@@ -178,183 +274,6 @@ impl From<SocketAddr> for MultipathMappedAddr {
     }
 }
 
-/// An address used to address a endpoint on any or all paths.
-///
-/// This is only used for initially connecting to a remote endpoint.  We instruct Noq to
-/// send to this address, and duplicate all packets for this address to send on all paths we
-/// might want to send the initial on:
-///
-/// - If this the first connection to the remote endpoint we don't know which path will work
-///   and send to all of them.
-///
-/// - If there already is an active connection to this endpoint we now which path to use.
-///
-/// It is but a newtype around an IPv6 Unique Local Addr.  And in our QUIC-facing socket
-/// APIs like [`noq::AsyncUdpSocket`] it comes in as the inner [`Ipv6Addr`], in those
-/// interfaces we have to be careful to do the conversion to this type.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct EndpointIdMappedAddr(Ipv6Addr);
-
-impl MappedAddr for EndpointIdMappedAddr {
-    const SUBNET: [u8; 2] = ENDPOINT_ID_SUBNET;
-
-    fn from_ipv6(addr: Ipv6Addr) -> Self {
-        Self(addr)
-    }
-
-    /// Returns a consistent [`SocketAddr`] for the [`EndpointIdMappedAddr`].
-    ///
-    /// This socket address does not have a routable IP address and port.
-    ///
-    /// This uses a made-up port number, since the port does not play a role in the
-    /// addressing.  This socket address is only to be used to pass into Noq.
-    fn private_socket_addr(&self) -> SocketAddr {
-        SocketAddr::new(IpAddr::from(self.0), MAPPED_PORT)
-    }
-}
-
-impl std::fmt::Display for EndpointIdMappedAddr {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "EndpointIdMappedAddr({})", self.0)
-    }
-}
-
-impl TryFrom<Ipv6Addr> for EndpointIdMappedAddr {
-    type Error = EndpointIdMappedAddrError;
-
-    fn try_from(value: Ipv6Addr) -> Result<Self, Self::Error> {
-        let octets = value.octets();
-        if octets[0] == ADDR_PREFIXL
-            && octets[1..6] == ADDR_GLOBAL_ID
-            && octets[6..8] == ENDPOINT_ID_SUBNET
-        {
-            return Ok(Self(value));
-        }
-        Err(e!(EndpointIdMappedAddrError))
-    }
-}
-
-/// Can occur when converting a [`SocketAddr`] to an [`EndpointIdMappedAddr`]
-#[stack_error(derive, add_meta)]
-#[error("Failed to convert")]
-pub(crate) struct EndpointIdMappedAddrError;
-
-/// An Ipv6 ULA address, identifying a relay path for a [`crate::EndpointId`].
-///
-/// Since iroh endpoint are reachable via a relay server we have a network path indicated by
-/// the `(EndpointId, RelayUrl)`.  However Noq can only handle socket addresses, so we use
-/// IPv6 addresses in a private IPv6 Unique Local Address range, which map to a unique
-/// `(EndointId, RelayUrl)` pair.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub(crate) struct RelayMappedAddr(Ipv6Addr);
-
-impl MappedAddr for RelayMappedAddr {
-    const SUBNET: [u8; 2] = RELAY_MAPPED_SUBNET;
-
-    fn from_ipv6(addr: Ipv6Addr) -> Self {
-        Self(addr)
-    }
-
-    /// Returns a consistent [`SocketAddr`] for the [`RelayMappedAddr`].
-    ///
-    /// This socket address does not have a routable IP address and port.
-    ///
-    /// This uses a made-up port number, since the port does not play a role in the
-    /// addressing.  This socket address is only to be used to pass into Noq.
-    fn private_socket_addr(&self) -> SocketAddr {
-        SocketAddr::new(IpAddr::from(self.0), MAPPED_PORT)
-    }
-}
-
-impl TryFrom<Ipv6Addr> for RelayMappedAddr {
-    type Error = RelayMappedAddrError;
-
-    fn try_from(value: Ipv6Addr) -> std::result::Result<Self, Self::Error> {
-        let octets = value.octets();
-        if octets[0] == ADDR_PREFIXL
-            && octets[1..6] == ADDR_GLOBAL_ID
-            && octets[6..8] == RELAY_MAPPED_SUBNET
-        {
-            return Ok(Self(value));
-        }
-        Err(e!(RelayMappedAddrError))
-    }
-}
-
-/// Can occur when converting a [`SocketAddr`] to an [`RelayMappedAddr`]
-#[stack_error(derive, add_meta)]
-#[error("Failed to convert")]
-pub(crate) struct RelayMappedAddrError;
-
-impl std::fmt::Display for RelayMappedAddr {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "RelayMappedAddr({})", self.0)
-    }
-}
-
-/// An Ipv6 ULA address, identifying a custom transport path.
-///
-/// Custom transports allow user-defined transport mechanisms. However Noq can only handle
-/// socket addresses, so we use IPv6 addresses in a private IPv6 Unique Local Address range,
-/// which map to a unique [`iroh_base::CustomAddr`].
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub(crate) struct CustomMappedAddr(Ipv6Addr);
-
-impl MappedAddr for CustomMappedAddr {
-    const SUBNET: [u8; 2] = CUSTOM_MAPPED_SUBNET;
-
-    fn from_ipv6(addr: Ipv6Addr) -> Self {
-        Self(addr)
-    }
-
-    /// Returns a consistent [`SocketAddr`] for the [`CustomMappedAddr`].
-    ///
-    /// This socket address does not have a routable IP address and port.
-    ///
-    /// This uses a made-up port number, since the port does not play a role in the
-    /// addressing.  This socket address is only to be used to pass into Noq.
-    fn private_socket_addr(&self) -> SocketAddr {
-        SocketAddr::new(IpAddr::from(self.0), MAPPED_PORT)
-    }
-}
-
-impl TryFrom<IpAddr> for CustomMappedAddr {
-    type Error = CustomMappedAddrError;
-
-    fn try_from(value: IpAddr) -> std::result::Result<Self, Self::Error> {
-        match value {
-            IpAddr::V4(_) => Err(e!(CustomMappedAddrError)),
-            IpAddr::V6(addr) => addr.try_into(),
-        }
-    }
-}
-
-impl TryFrom<Ipv6Addr> for CustomMappedAddr {
-    type Error = CustomMappedAddrError;
-
-    fn try_from(value: Ipv6Addr) -> std::result::Result<Self, Self::Error> {
-        let octets = value.octets();
-        if octets[0] == ADDR_PREFIXL
-            && octets[1..6] == ADDR_GLOBAL_ID
-            && octets[6..8] == CUSTOM_MAPPED_SUBNET
-        {
-            return Ok(Self(value));
-        }
-        Err(e!(CustomMappedAddrError))
-    }
-}
-
-/// Can occur when converting a [`SocketAddr`] to a [`CustomMappedAddr`]
-#[stack_error(derive, add_meta)]
-#[error("Failed to convert")]
-pub(crate) struct CustomMappedAddrError;
-
-impl std::fmt::Display for CustomMappedAddr {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "CustomMappedAddr({})", self.0)
-    }
-}
-
 /// A bi-directional map between a key and a [`MappedAddr`].
 ///
 /// Addresses are derived from the key with a secret random key, so they are stable for the
@@ -383,15 +302,15 @@ impl<K: Eq + Hash, V: Eq + Hash> Default for AddrMap<K, V> {
     }
 }
 
-impl<K, V> AddrMap<K, V>
+impl<K, S> AddrMap<K, MappedAddr<S>>
 where
     K: MappedAddrKey + Eq + Hash + Clone + fmt::Debug,
-    V: MappedAddr + Eq + Hash + Copy + fmt::Debug,
+    S: Subnet,
 {
     /// Returns a handle to the entry for `key`, inserting it if needed.
     ///
     /// Returns `None` if the address derived for `key` already belongs to another key.
-    pub(super) fn get(&self, key: &K) -> Option<MappedAddrHandle<K, V>> {
+    pub(super) fn get(&self, key: &K) -> Option<MappedAddrHandle<K, MappedAddr<S>>> {
         let mut inner = lock(&self.inner);
         if let Some(entry) = inner.addrs.get(key).and_then(Weak::upgrade) {
             return Some(MappedAddrHandle(entry));
@@ -413,14 +332,17 @@ where
     }
 
     /// Returns a handle to the entry for `addr`, if one exists.
-    pub(super) fn lookup(&self, addr: &V) -> Option<MappedAddrHandle<K, V>> {
+    pub(super) fn lookup(
+        &self,
+        addr: &MappedAddr<S>,
+    ) -> Option<MappedAddrHandle<K, MappedAddr<S>>> {
         let inner = lock(&self.inner);
         let entry = inner.lookup.get(addr).and_then(Weak::upgrade)?;
         Some(MappedAddrHandle(entry))
     }
 
     /// Returns the key for `addr`, if an entry exists.
-    pub(super) fn lookup_key(&self, addr: &V) -> Option<K> {
+    pub(super) fn lookup_key(&self, addr: &MappedAddr<S>) -> Option<K> {
         self.lookup(addr).map(|handle| handle.key().clone())
     }
 
@@ -439,14 +361,14 @@ where
     ///
     /// Only the local part of the IPv6 address is derived like this, it semantically
     /// `BLAKE3-keyed(secret, "iroh mapped addr v1" || subnet || encode(key))[0..8]`.
-    fn derive_addr(&self, key: &K) -> V {
+    fn derive_addr(&self, key: &K) -> MappedAddr<S> {
         let mut hasher = blake3::Hasher::new_keyed(&self.secret);
         hasher.update(ADDR_DOMAIN);
-        hasher.update(&V::SUBNET);
+        hasher.update(&S::SUBNET);
         key.hash_into(&mut hasher);
         let mut interface_id = [0u8; 8];
         hasher.finalize_xof().fill(&mut interface_id);
-        V::from_interface_id(interface_id)
+        MappedAddr::from_interface_id(interface_id)
     }
 }
 

@@ -32,8 +32,8 @@ pub(crate) use self::remote_state::{
 use super::{
     DirectAddr, Metrics as SocketMetrics,
     mapped_addrs::{
-        AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MappedAddr, MappedAddrEntry,
-        MultipathMappedAddr, RelayMappedAddr,
+        AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MappedAddrEntry, MultipathMappedAddr,
+        RelayMappedAddr,
     },
     transports,
 };

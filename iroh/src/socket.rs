@@ -95,7 +95,7 @@ pub(crate) mod remote_map;
 pub(crate) mod transports;
 
 pub(crate) use self::mapped_addrs::MappedAddrEntry;
-use self::mapped_addrs::{EndpointIdMappedAddr, MappedAddr, RecentAddrs};
+use self::mapped_addrs::{EndpointIdMappedAddr, RecentAddrs};
 pub use self::metrics::Metrics;
 
 // TODO: Use this
@@ -2226,8 +2226,7 @@ mod tests {
         endpoint::{QuicTransportConfig, presets},
         socket::{
             EndpointInner, StaticConfig, TransportConfig,
-            biased_rtt_path_selector::BiasedRttPathSelector,
-            mapped_addrs::{EndpointIdMappedAddr, MappedAddr},
+            biased_rtt_path_selector::BiasedRttPathSelector, mapped_addrs::EndpointIdMappedAddr,
         },
         tls::{self, DEFAULT_MAX_TLS_TICKETS, misc::RustlsTokenKey},
     };
