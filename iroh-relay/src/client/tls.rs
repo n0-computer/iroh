@@ -29,6 +29,16 @@ use super::{
 };
 use crate::defaults::timeouts::*;
 
+fn url_tls_server_name(url: &Url) -> Option<rustls::pki_types::ServerName<'static>> {
+    match url.host()? {
+        url::Host::Domain(domain) => {
+            rustls::pki_types::ServerName::try_from(domain.to_owned()).ok()
+        }
+        url::Host::Ipv4(ip) => Some(ip.into()),
+        url::Host::Ipv6(ip) => Some(ip.into()),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct MaybeTlsStreamBuilder {
     url: Url,
@@ -78,8 +88,7 @@ impl MaybeTlsStreamBuilder {
 
         if self.use_tls() {
             trace!("Starting TLS handshake");
-            let hostname = self
-                .tls_servername()
+            let hostname = url_tls_server_name(&self.url)
                 .ok_or_else(|| e!(ConnectError::InvalidTlsServername))?;
 
             let hostname = hostname.to_owned();
@@ -103,12 +112,6 @@ impl MaybeTlsStreamBuilder {
             "ws" => false,
             _ => true,
         }
-    }
-
-    fn tls_servername(&self) -> Option<rustls::pki_types::ServerName<'_>> {
-        let host_str = self.url.host_str()?;
-        let servername = rustls::pki_types::ServerName::try_from(host_str).ok()?;
-        Some(servername)
     }
 
     async fn dial_url(
@@ -144,17 +147,14 @@ impl MaybeTlsStreamBuilder {
         let io = if proxy_url.scheme() == "http" {
             MaybeTlsStream::Raw(tcp_stream)
         } else {
-            let hostname = proxy_url.host_str().ok_or_else(|| {
-                e!(DialError::ProxyInvalidUrl {
+            if proxy_url.host().is_none() {
+                return Err(e!(DialError::ProxyInvalidUrl {
                     proxy_url: proxy_url.clone()
-                })
-            })?;
-            let hostname =
-                rustls::pki_types::ServerName::try_from(hostname.to_string()).map_err(|_| {
-                    e!(DialError::ProxyInvalidTlsServername {
-                        proxy_hostname: hostname.to_string()
-                    })
-                })?;
+                }));
+            }
+            let proxy_hostname = proxy_url.host_str().unwrap_or_default().to_string();
+            let hostname = url_tls_server_name(&proxy_url)
+                .ok_or_else(|| e!(DialError::ProxyInvalidTlsServername { proxy_hostname }))?;
             let tls_stream = tls_connector.connect(hostname, tcp_stream).await?;
             MaybeTlsStream::Tls(tls_stream)
         };
@@ -392,15 +392,80 @@ fn with_password_masked(url: &Url) -> Url {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    #[cfg(feature = "server")]
+    use std::{sync::Arc, time::Duration};
+
     use tokio::net::TcpListener;
 
     use super::*;
     use crate::test_utils::static_resolver;
 
+    #[cfg(feature = "server")]
+    fn tls_test_config(
+        certs: &[rustls::pki_types::CertificateDer<'static>],
+    ) -> rustls::ClientConfig {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert.clone()).expect("valid test certificate");
+        }
+        rustls::ClientConfig::builder_with_provider(crate::tls::default_provider())
+            .with_safe_default_protocol_versions()
+            .expect("supported TLS protocols")
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    }
+
     fn relay_url(port: u16) -> Url {
         format!("http://relay.test:{port}")
             .parse()
             .expect("valid url")
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn ipv6_https_relay_completes_tls_handshake() {
+        let listener = match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("skipping IPv6 relay TLS test: {err}");
+                return;
+            }
+        };
+        let port = listener.local_addr().expect("listener address").port();
+
+        let (certs, server_config) = crate::server::testing::self_signed_tls_certs_and_config();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept TLS connection");
+            acceptor
+                .accept(stream)
+                .await
+                .expect("complete TLS handshake");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let url = Url::parse(&format!("https://[::1]:{port}/")).expect("valid IPv6 URL");
+        let builder = MaybeTlsStreamBuilder::new(url, DnsResolver::new(), tls_test_config(&certs));
+
+        tokio::time::timeout(Duration::from_secs(5), builder.connect())
+            .await
+            .expect("IPv6 relay TLS handshake timed out")
+            .expect("IPv6 relay TLS handshake failed");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("TLS server task timed out")
+            .expect("TLS server task failed");
+    }
+
+    #[test]
+    fn ipv6_proxy_url_uses_ip_tls_server_name() {
+        let proxy_url: Url = "https://[::1]:3340/".parse().expect("valid IPv6 URL");
+
+        assert!(matches!(
+            url_tls_server_name(&proxy_url),
+            Some(rustls::pki_types::ServerName::IpAddress(_))
+        ));
     }
 
     /// An unreachable IPv4 address (RFC 5737 TEST-NET-1).
