@@ -19,7 +19,7 @@ use n0_future::{
     time::{self},
 };
 use percent_encoding::percent_decode_str;
-use rustls::client::Resumption;
+use rustls::{client::Resumption, pki_types::ServerName};
 use tokio::net::TcpStream;
 use tracing::{Instrument, error, info_span};
 
@@ -78,11 +78,8 @@ impl MaybeTlsStreamBuilder {
 
         if self.use_tls() {
             trace!("Starting TLS handshake");
-            let hostname = self
-                .tls_servername()
-                .ok_or_else(|| e!(ConnectError::InvalidTlsServername))?;
-
-            let hostname = hostname.to_owned();
+            let hostname =
+                tls_server_name(&self.url).ok_or_else(|| e!(ConnectError::InvalidTlsServername))?;
             let tls_stream = tls_connector
                 .connect(hostname, tcp_stream)
                 .await
@@ -103,12 +100,6 @@ impl MaybeTlsStreamBuilder {
             "ws" => false,
             _ => true,
         }
-    }
-
-    fn tls_servername(&self) -> Option<rustls::pki_types::ServerName<'_>> {
-        let host_str = self.url.host_str()?;
-        let servername = rustls::pki_types::ServerName::try_from(host_str).ok()?;
-        Some(servername)
     }
 
     async fn dial_url(
@@ -144,17 +135,16 @@ impl MaybeTlsStreamBuilder {
         let io = if proxy_url.scheme() == "http" {
             MaybeTlsStream::Raw(tcp_stream)
         } else {
-            let hostname = proxy_url.host_str().ok_or_else(|| {
+            let host = proxy_url.host_str().ok_or_else(|| {
                 e!(DialError::ProxyInvalidUrl {
                     proxy_url: proxy_url.clone()
                 })
             })?;
-            let hostname =
-                rustls::pki_types::ServerName::try_from(hostname.to_string()).map_err(|_| {
-                    e!(DialError::ProxyInvalidTlsServername {
-                        proxy_hostname: hostname.to_string()
-                    })
-                })?;
+            let hostname = tls_server_name(&proxy_url).ok_or_else(|| {
+                e!(DialError::ProxyInvalidTlsServername {
+                    proxy_hostname: host.to_string()
+                })
+            })?;
             let tls_stream = tls_connector.connect(hostname, tcp_stream).await?;
             MaybeTlsStream::Tls(tls_stream)
         };
@@ -366,6 +356,16 @@ fn pop_family(addrs: &mut VecDeque<IpAddr>, next_is_v6: &mut bool) -> Option<IpA
     Some(addr)
 }
 
+/// Returns the TLS server name for the host of `url`.
+fn tls_server_name(url: &Url) -> Option<ServerName<'static>> {
+    // `ServerName` rejects the brackets `Url::host_str` keeps around an IPv6 address.
+    match url.host()? {
+        url::Host::Domain(name) => ServerName::try_from(name.to_string()).ok(),
+        url::Host::Ipv4(ip) => Some(ServerName::from(IpAddr::V4(ip))),
+        url::Host::Ipv6(ip) => Some(ServerName::from(IpAddr::V6(ip))),
+    }
+}
+
 fn url_port(url: &Url) -> Option<u16> {
     if let Some(port) = url.port() {
         return Some(port);
@@ -549,5 +549,74 @@ mod tests {
         assert!(!logs_contain("s3cret"));
         // "user:s3cret" in base64.
         assert!(!logs_contain("dXNlcjpzM2NyZXQ="));
+    }
+
+    #[cfg(all(feature = "server", with_crypto_provider))]
+    async fn setup_ipv6_tls() -> (TcpListener, tokio_rustls::TlsAcceptor, rustls::ClientConfig) {
+        let (certs, server_config) = crate::server::testing::self_signed_tls_certs_and_config();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(certs);
+        let client_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls::default_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        (listener, acceptor, client_config)
+    }
+
+    #[cfg(all(feature = "server", with_crypto_provider))]
+    #[tokio::test]
+    async fn connects_tls_to_ipv6_relay_url() {
+        let (listener, acceptor, client_config) = setup_ipv6_tls().await;
+        let port = listener.local_addr().unwrap().port();
+        let server = task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await.map(|_| ())
+        });
+
+        let url = format!("https://[::1]:{port}").parse().unwrap();
+        let resolver = static_resolver(vec![], vec![]);
+        let stream = MaybeTlsStreamBuilder::new(url, resolver, client_config)
+            .connect()
+            .await
+            .unwrap();
+        assert!(matches!(stream, MaybeTlsStream::Tls(_)));
+        server.await.unwrap().unwrap();
+    }
+
+    #[cfg(all(feature = "server", with_crypto_provider))]
+    #[tokio::test]
+    async fn connects_tls_to_ipv6_proxy_url() {
+        use tokio::io::AsyncReadExt;
+
+        let (listener, acceptor, client_config) = setup_ipv6_tls().await;
+        let port = listener.local_addr().unwrap().port();
+        let proxy = task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            String::from_utf8(head).unwrap()
+        });
+
+        let relay_url = "https://[2001:db8::1]".parse().unwrap();
+        let proxy_url = format!("https://[::1]:{port}").parse().unwrap();
+        let resolver = static_resolver(vec![], vec![]);
+        let res = MaybeTlsStreamBuilder::new(relay_url, resolver, client_config)
+            .proxy_url(Some(proxy_url))
+            .connect()
+            .await;
+        assert!(res.is_err(), "the proxy never opens the tunnel");
+
+        let head = proxy.await.unwrap();
+        assert!(
+            head.starts_with("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"),
+            "{head}"
+        );
     }
 }
