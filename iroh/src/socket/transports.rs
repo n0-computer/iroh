@@ -1457,7 +1457,7 @@ mod tests {
             destination: sock
                 .mapped_addrs
                 .relay_addrs
-                .get(&(relay_url, endpoint.id()))
+                .get_pinned(&(relay_url, endpoint.id()))
                 .private_socket_addr(),
             ecn: None,
             contents: b"datagram",
