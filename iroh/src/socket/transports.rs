@@ -657,25 +657,26 @@ impl Default for Addr {
     }
 }
 
+/// Unmaps IPv4-mapped addresses without losing IPv6 scope IDs or flow labels.
+pub(super) fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(_) => addr,
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(ip.into(), v6.port()),
+            None => addr,
+        },
+    }
+}
+
 impl From<SocketAddr> for Addr {
     fn from(value: SocketAddr) -> Self {
-        match value {
-            SocketAddr::V4(_) => Self::Ip(value),
-            SocketAddr::V6(addr) => {
-                Self::Ip(SocketAddr::new(addr.ip().to_canonical(), addr.port()))
-            }
-        }
+        Self::Ip(canonical_socket_addr(value))
     }
 }
 
 impl From<&SocketAddr> for Addr {
     fn from(value: &SocketAddr) -> Self {
-        match value {
-            SocketAddr::V4(_) => Self::Ip(*value),
-            SocketAddr::V6(addr) => {
-                Self::Ip(SocketAddr::new(addr.ip().to_canonical(), addr.port()))
-            }
-        }
+        Self::from(*value)
     }
 }
 
@@ -1257,15 +1258,10 @@ impl noq::UdpSender for Sender {
                     }
                 }
             }
-            MultipathMappedAddr::Ip(socket_addr) => {
-                // Ensure IPv6 mapped addresses are converted back
-                let socket_addr =
-                    SocketAddr::new(socket_addr.ip().to_canonical(), socket_addr.port());
-                FourTuple::Ip {
-                    remote: socket_addr,
-                    local: noq_transmit.src_ip,
-                }
-            }
+            MultipathMappedAddr::Ip(socket_addr) => FourTuple::Ip {
+                remote: canonical_socket_addr(socket_addr),
+                local: noq_transmit.src_ip,
+            },
         };
 
         let transmit = Transmit {
@@ -1315,6 +1311,18 @@ mod tests {
     use n0_watcher::Watchable;
 
     use super::*;
+
+    #[test]
+    fn ip_transport_addr_preserves_ipv6_scope() {
+        let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 443, 42, 7));
+        assert_eq!(Addr::from(scoped), Addr::Ip(scoped));
+        assert_eq!(Addr::from(&scoped), Addr::Ip(scoped));
+
+        let mapped = "[::ffff:192.0.2.1]:443".parse::<SocketAddr>().unwrap();
+        let ipv4 = "192.0.2.1:443".parse().unwrap();
+        assert_eq!(Addr::from(mapped), Addr::Ip(ipv4));
+        assert_eq!(Addr::from(&mapped), Addr::Ip(ipv4));
+    }
 
     impl TransportsSender {
         pub(in crate::socket) fn with_bounded_relay(
