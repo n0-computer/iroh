@@ -6,14 +6,12 @@ use std::{
     time::Duration,
 };
 
-use axum_server::{
-    accept::Accept,
-    tls_rustls::{RustlsAcceptor, RustlsConfig},
-};
+use axum_server::accept::Accept;
 use n0_error::{Result, StackResultExt, StdResultExt, bail_any};
 use n0_future::{FutureExt, future::Boxed as BoxFuture};
 use rustls::{
     ServerConfig,
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use serde::{Deserialize, Serialize};
@@ -65,7 +63,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub(crate) enum TlsAcceptor {
     LetsEncrypt(AxumAcceptor),
-    Manual(RustlsAcceptor),
+    Manual(tokio_rustls::TlsAcceptor),
 }
 
 impl<I: AsyncRead + AsyncWrite + Unpin + Send + 'static, S: Send + 'static> Accept<I, S>
@@ -78,9 +76,12 @@ impl<I: AsyncRead + AsyncWrite + Unpin + Send + 'static, S: Send + 'static> Acce
     fn accept(&self, stream: I, service: S) -> Self::Future {
         let accept = match self {
             Self::LetsEncrypt(a) => a.accept(stream, service).boxed(),
-            Self::Manual(a) => a.accept(stream, service).boxed(),
+            Self::Manual(a) => {
+                let accept = a.accept(stream);
+                async move { Ok((accept.await?, service)) }.boxed()
+            }
         };
-        // The ACME acceptor has no handshake timeout of its own.
+        // Neither acceptor enforces our handshake timeout on its own.
         async move {
             tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept)
                 .await
@@ -95,32 +96,58 @@ impl<I: AsyncRead + AsyncWrite + Unpin + Send + 'static, S: Send + 'static> Acce
     }
 }
 
+/// Returns the crypto provider for the HTTPS server and its Let's Encrypt client.
+///
+/// Uses aws-lc-rs, even if ring is also enabled, and offers the post-quantum hybrid key
+/// exchange X25519MLKEM768 first.
+#[cfg(feature = "tls-aws-lc-rs")]
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Returns the crypto provider for the HTTPS server and its Let's Encrypt client.
+///
+/// Offers the post-quantum hybrid key exchange X25519MLKEM768 first, followed by *ring*'s
+/// default key exchange groups.
+#[cfg(all(feature = "tls-ring-ml-kem", not(feature = "tls-aws-lc-rs")))]
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+    let ring = rustls::crypto::ring::default_provider();
+    let mut kx_groups = vec![noq_proto::crypto::rustls::X25519MLKEM768];
+    kx_groups.extend(ring.kx_groups);
+    Arc::new(CryptoProvider { kx_groups, ..ring })
+}
+
+/// Returns the crypto provider for the HTTPS server and its Let's Encrypt client.
+///
+/// Offers only classical key exchange, no post-quantum hybrids.
+#[cfg(not(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs")))]
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 impl TlsAcceptor {
     fn self_signed(domains: Vec<String>) -> Result<Self> {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(domains).anyerr()?;
         let key = PrivateKeyDer::try_from(signing_key.serialize_der())?;
 
-        let mut config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .anyerr()?
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.der().clone()], key)
-                .anyerr()?;
+        let mut config = ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .anyerr()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .anyerr()?;
 
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let acceptor = RustlsAcceptor::new(RustlsConfig::from_config(Arc::new(config)));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         Ok(Self::Manual(acceptor))
     }
 
     async fn manual(domains: Vec<String>, dir: PathBuf) -> Result<Self> {
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .anyerr()?
-        .with_no_client_auth();
+        let config = ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .anyerr()?
+            .with_no_client_auth();
 
         if domains.len() != 1 {
             bail_any!("Multiple domains in manual mode are not supported");
@@ -134,8 +161,7 @@ impl TlsAcceptor {
         let secret_key = load_secret_key(key_path).await?;
 
         let config = config.with_single_cert(certs, secret_key).anyerr()?;
-        let config = RustlsConfig::from_config(Arc::new(config));
-        let acceptor = RustlsAcceptor::new(config);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         Ok(Self::Manual(acceptor))
     }
 
@@ -145,8 +171,12 @@ impl TlsAcceptor {
         is_production: bool,
         dir: PathBuf,
     ) -> Result<Self> {
-        let config = rustls::ServerConfig::builder().with_no_client_auth();
-        let mut state = AcmeConfig::new(domains)
+        let provider = crypto_provider();
+        let config = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .anyerr()?
+            .with_no_client_auth();
+        let mut state = AcmeConfig::new_with_crypto_provider(domains, provider)
             .contact([format!("mailto:{contact}")])
             .cache_option(Some(DirCache::new(dir)))
             .directory_lets_encrypt(is_production)
@@ -210,12 +240,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_handshake_timeout() {
-        let TlsAcceptor::Manual(inner) =
-            TlsAcceptor::self_signed(vec!["localhost".to_string()]).unwrap()
-        else {
-            unreachable!("self-signed mode uses the manual acceptor");
-        };
-        let acceptor = TlsAcceptor::Manual(inner.handshake_timeout(Duration::from_secs(3600)));
+        let acceptor = TlsAcceptor::self_signed(vec!["localhost".to_string()]).unwrap();
         let (_client, server_io) = tokio::io::duplex(1024);
 
         let start = Instant::now();

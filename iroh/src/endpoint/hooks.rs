@@ -90,6 +90,10 @@ pub trait EndpointHooks: std::fmt::Debug + Send + Sync {
     /// [`AfterHandshakeOutcome::Reject`], the connection is closed with the provided error code
     /// and reason.
     ///
+    /// NAT traversal starts before this hook runs, so a remote that a hook rejects may already
+    /// have received this endpoint's direct addresses. A rejection keeps the connection from the
+    /// application, but does not hide those addresses from the remote.
+    ///
     /// The hook receives the [`Connection`] by reference so that implementations can read any
     /// information they need synchronously. Do not clone the [`Connection`] out of the hook:
     /// holding a strong [`Connection`] handle keeps the connection alive and disables

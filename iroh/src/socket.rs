@@ -19,6 +19,7 @@ use std::{
     fmt::Display,
     io,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -174,6 +175,9 @@ pub(crate) struct Options {
 
     /// Proxy configuration.
     pub(crate) proxy_url: Option<Url>,
+
+    /// Minimum relay protocol version allowed during negotiation for all relay connections.
+    pub(crate) min_relay_protocol_version: crate::RelayProtocolVersion,
 
     /// TLS configuration for HTTPS and non-iroh-QUIC connections.
     pub(crate) tls_config: rustls::ClientConfig,
@@ -879,6 +883,7 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             dns_resolver,
             proxy_url,
+            min_relay_protocol_version,
             server_config,
             tls_config,
             metrics,
@@ -893,7 +898,6 @@ impl EndpointInner {
 
         let address_lookup =
             address_lookup::AddressLookupServices::with_metrics(metrics.address_lookup.clone());
-        let port_mapper = portmapper::create_client(&portmapper_config);
 
         let relay_transport_configs: Vec<_> = transport_configs
             .iter()
@@ -925,6 +929,7 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
             proxy_url: proxy_url.clone(),
+            min_protocol_version: min_relay_protocol_version,
             ipv6_reported: ipv6_reported.clone(),
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
@@ -942,21 +947,26 @@ impl EndpointInner {
         )
         .map_err(|err| e!(BindError::Sockets, err))?;
 
-        if let Some(v4_port) = transports.local_addrs().into_iter().find_map(|t| {
+        let v4_port = transports.local_addrs().into_iter().find_map(|t| {
             if let transports::Addr::Ip(SocketAddr::V4(addr)) = t {
                 Some(addr.port())
             } else {
                 None
             }
-        }) {
-            // NOTE: we can end up with a zero port if `netwatch::UdpSocket::socket_addr` fails
-            match v4_port.try_into() {
-                Ok(non_zero_port) => {
-                    port_mapper.update_local_port(non_zero_port);
-                }
-                Err(_zero_port) => debug!("Skipping port mapping with zero local port"),
+        });
+        // NOTE: we can end up with a zero port if `netwatch::UdpSocket::socket_addr` fails
+        let port_mapper = match v4_port.map(NonZeroU16::try_from) {
+            Some(Ok(local_port)) => {
+                let port_mapper = portmapper::create_client(&portmapper_config);
+                port_mapper.update_local_port(local_port);
+                port_mapper
             }
-        }
+            Some(Err(_zero_port)) => {
+                debug!("Skipping port mapping with zero local port");
+                portmapper::create_client(&portmapper::PortmapperConfig::Disabled)
+            }
+            None => portmapper::create_client(&portmapper::PortmapperConfig::Disabled),
+        };
 
         let (actor_sender, actor_receiver) = mpsc::channel(256);
 
@@ -1762,6 +1772,12 @@ impl Actor {
     fn re_stun(&mut self, why: UpdateReason) {
         let state = IfStateDetails::from(&self.network_state);
 
+        if self.sock.relay_map.is_empty() {
+            // Reports don't run if rleays aren't available, so inject a default one.
+            self.transports_network_change
+                .on_network_change(&net_report::Report::default());
+        }
+
         // This block is a band-aid for https://github.com/n0-computer/iroh/issues/4588
         // See patchbay test `lan_switch_advertises_new_addr_without_relay`
         #[cfg(not(wasm_browser))]
@@ -1983,8 +1999,12 @@ impl Actor {
     fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>) {
         if let Some(ref mut r) = report {
             self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
+            let relay_map = &self.sock.relay_map;
+            // A report that started before a relay was removed can still prefer that relay.
+            r.preferred_relay.take_if(|url| !relay_map.contains(url));
             if r.preferred_relay.is_none()
                 && let Some(my_relay) = self.sock.my_relay()
+                && relay_map.contains(&my_relay)
             {
                 r.preferred_relay.replace(my_relay);
             }
@@ -2171,6 +2191,7 @@ mod tests {
             ],
             secret_key,
             proxy_url: None,
+            min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             dns_resolver: DnsResolver::new(),
             server_config,
             tls_config: CaTlsConfig::default()
@@ -2591,6 +2612,7 @@ mod tests {
             address_lookup_user_data: None,
             dns_resolver,
             proxy_url: None,
+            min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             server_config,
             tls_config: CaTlsConfig::default()
                 .client_config(crypto_provider.clone())

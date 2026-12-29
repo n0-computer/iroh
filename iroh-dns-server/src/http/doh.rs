@@ -28,6 +28,9 @@ use crate::state::AppState;
 mod extract;
 pub(crate) mod response;
 
+/// The size of the largest DNS message.
+pub(super) const MAX_BODY_SIZE: usize = u16::MAX as usize;
+
 /// GET handler for resolving DoH queries
 pub(super) async fn get(
     State(state): State<AppState>,

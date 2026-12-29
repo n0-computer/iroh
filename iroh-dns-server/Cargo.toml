@@ -1,6 +1,6 @@
 [package]
 name = "iroh-dns-server"
-version = "1.4.1"
+version = "1.7.0"
 edition = "2024"
 description = "A pkarr relay and DNS server"
 license = "MIT OR Apache-2.0"
@@ -15,7 +15,7 @@ workspace = true
 [dependencies]
 async-trait = "0.1.77"
 axum = { version = "0.8", features = ["macros"] }
-axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 base64-url = "4.0"
 bytes = "1.11"
 clap = { version = "4", features = ["derive"] }
@@ -27,17 +27,18 @@ derive_more = { version = "2.0.1", features = [
 ] }
 dirs-next = "2.0.0"
 governor = "0.10"
-hickory-server = { version = "0.26.0", features = ["https-ring"] }
+hickory-server = { version = "0.26.4", features = ["https-ring"] }
 http = "1.0.0"
 humantime = "2.2.0"
 humantime-serde = "1.1.1"
 hyper-util = { version = "0.1.20", features = ["server-auto", "tokio"] }
-iroh-base = { version = "1.4.1", path = "../iroh-base", features = ["key"] }
+iroh-base = { version = "1.7.0", path = "../iroh-base", features = ["key"] }
 iroh-metrics = { version = "1.0.2", features = ["service"] }
-iroh-dns = { version = "1.4.1", path = "../iroh-dns" }
+iroh-dns = { version = "1.7.0", path = "../iroh-dns" }
 lru = "0.19.0"
-n0-mainline = "0.7"
+n0-mainline = "0.8"
 n0-future = "0.3"
+noq-proto = { version = "1.7.0", default-features = false, optional = true }
 rcgen = "0.14"
 redb = "4.1.0"
 regex = "1.10.3"
@@ -48,11 +49,11 @@ n0-error = "1.0.0"
 strum = { version = "0.28", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging"] }
-tokio-rustls-acme = { version = "0.9", features = ["axum"] }
+tokio-rustls-acme = { version = "0.11", features = ["axum"] }
 tokio-stream = "0.1.14"
 tokio-util = "0.7"
 toml = "1.0.6"
-tower-http = { version = "0.7.1", features = ["cors", "trace"] }
+tower-http = { version = "0.7.1", features = ["cors", "timeout", "trace"] }
 tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
 tracing = "0.1"
 tracing-subscriber = "0.3.18"
@@ -66,7 +67,7 @@ iroh = { path = "../iroh" }
 n0-error = { version = "1.0.0", features = ["anyhow"] }
 n0-tracing-test = "0.3"
 rand = "0.10"
-simple-dns = "0.12"
+simple-dns = "0.13"
 rand_chacha = "0.10"
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider", "http2", "json"
@@ -74,21 +75,33 @@ reqwest = { version = "0.13", default-features = false, features = [
 serde_json = "1.0.145"
 tempfile = "3.23.0"
 tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 # patchbay netsim test dependencies (linux only)
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ctor = "1.0"
-patchbay = "0.7"
+patchbay = "0.8"
 testdir = "0.10"
 
 [features]
-default = ["ring"]
-ring = ["rustls/ring", "tokio-rustls/ring"]
+# `ring` is still listed among the default features, because removing a default feature is a
+# breaking change. Keeping it in this list adds no code, since `ring` only enables `tls-ring`,
+# which `tls-ring-ml-kem` already enables.
+default = ["tls-ring-ml-kem", "ring"]
+# Use ring as the crypto backend.
+tls-ring = ["rustls/ring", "tokio-rustls/ring"]
+# Prefer the post-quantum hybrid key exchange X25519MLKEM768. Implies `tls-ring`.
+tls-ring-ml-kem = ["tls-ring", "dep:noq-proto", "noq-proto/ring-ml-kem"]
+# Use aws-lc-rs as the crypto backend, even if ring is also enabled.
+# Prefers the post-quantum hybrid key exchange X25519MLKEM768.
+tls-aws-lc-rs = ["rustls/aws-lc-rs", "rustls/prefer-post-quantum", "tokio-rustls/aws-lc-rs"]
+# Alias for `tls-ring`, kept for compatibility.
+ring = ["tls-ring"]
 
 [[bin]]
 name = "iroh-dns-server"
 path = "src/main.rs"
-required-features = ["ring"]
+required-features = ["tls-ring"]
 
 [[bench]]
 name = "write"
@@ -96,7 +109,7 @@ harness = false
 
 [[example]]
 name = "publish"
-required-features = ["ring"]
+required-features = ["tls-ring"]
 
 [package.metadata.docs.rs]
 all-features = true

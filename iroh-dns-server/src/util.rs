@@ -152,11 +152,62 @@ pub(crate) fn record_set_append_origin(
 ) -> Result<RecordSet, ProtoError> {
     let new_name = input.name().clone().append_name(origin)?;
     let mut output = RecordSet::new(new_name.clone(), input.record_type(), serial);
+    output.set_ttl(input.ttl());
     // TODO: less clones
-    for record in input.records_without_rrsigs() {
-        let mut record = record.clone();
-        record.name = new_name.clone();
-        output.insert(record, serial);
-    }
+    let records = input
+        .records_without_rrsigs()
+        .map(|record| {
+            let mut record = record.clone();
+            record.name = new_name.clone();
+            record
+        })
+        .collect();
+    // `RecordSet::insert` would compare every pair of records again on each query.
+    output.set_records(records);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use hickory_server::proto::rr::{RData, rdata::TXT};
+
+    use super::*;
+
+    #[test]
+    fn record_set_append_origin_does_not_compare_records() -> Result<(), ProtoError> {
+        let name = Name::from_ascii("_iroh")?;
+        let rdata =
+            RData::TXT(TXT::try_from("relay=https://example.com".to_string()).expect("valid TXT"));
+        let record = Record::from_rdata(name.clone(), 30, rdata);
+        let mut input = RecordSet::with_ttl(name, RecordType::TXT, 30);
+        input.set_records(vec![record.clone(), record]);
+
+        let origin = Name::from_ascii("key.dns.example.")?;
+        let output = record_set_append_origin(&input, &origin, 0)?;
+        assert_eq!(output.records_count(), input.records_count());
+        Ok(())
+    }
+
+    #[test]
+    fn record_set_append_origin_keeps_record_ttls() -> Result<(), ProtoError> {
+        let name = Name::from_ascii("_iroh")?;
+        let mut input = RecordSet::new(name.clone(), RecordType::TXT, 0);
+        for (ttl, value) in [
+            (30, "relay=https://example.com"),
+            (60, "addr=192.0.2.1:4433"),
+        ] {
+            let rdata = RData::TXT(TXT::try_from(value.to_string()).expect("valid TXT"));
+            input.insert(Record::from_rdata(name.clone(), ttl, rdata), 0);
+        }
+
+        let origin = Name::from_ascii("key.dns.example.")?;
+        let output = record_set_append_origin(&input, &origin, 0)?;
+        let records: Vec<_> = output
+            .records_without_rrsigs()
+            .map(|record| (record.name.to_string(), record.ttl))
+            .collect();
+        let name = "_iroh.key.dns.example.".to_string();
+        assert_eq!(records, [(name.clone(), 30), (name, 60)]);
+        Ok(())
+    }
 }

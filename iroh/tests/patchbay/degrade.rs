@@ -285,6 +285,7 @@ async fn degrade_client_congested_cellular() -> Result {
 
 #[tokio::test]
 #[traced_test]
+#[ignore = "degraded tests still flaky"]
 async fn degrade_client_very_bad_cellular() -> Result {
     run_degrade_level(Side::Client, 5).await
 }

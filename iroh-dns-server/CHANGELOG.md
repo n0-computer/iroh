@@ -3,6 +3,52 @@
 All notable changes to iroh-dns-server will be documented in this file.
 
 <!-- git-cliff: end of header -->
+## [1.7.0](https://github.com/n0-computer/iroh/compare/v1.6.0..1.7.0) - 2026-12-10
+
+### ⛰️  Features
+
+- *(iroh-dns-server)* Prefer X25519MLKEM768 ([#4765](https://github.com/n0-computer/iroh/issues/4765)) - ([576bff1](https://github.com/n0-computer/iroh/commit/576bff115f6f3622c33499187c07b035b82a238d))
+
+
+## [1.6.0](https://github.com/n0-computer/iroh/compare/v1.5.0..v1.6.0) - 2026-12-02
+
+### 🐛 Bug Fixes
+
+- *(iroh-dns-server)* Bound the size and time of request bodies - ([57ff9b3](https://github.com/n0-computer/iroh/commit/57ff9b377151da2fe866043cb417f259c5f7089c))
+- *(iroh-dns-server)* Rate limit IPv6 pkarr publishers per /64 network - ([cc3fee5](https://github.com/n0-computer/iroh/commit/cc3fee5abfc329ebb294a7a5fd7d6436e4948bce))
+- *(iroh-dns-server)* Read the DHT cache size without walking the cache - ([8d8e97d](https://github.com/n0-computer/iroh/commit/8d8e97d0e31f1091f27c76468454327185b216a6))
+- *(iroh-dns-server)* Answer NODATA for a type missing at an existing name - ([32ca032](https://github.com/n0-computer/iroh/commit/32ca0325f99196a0e1ab4aa04f08962d88afa38a))
+- *(iroh-dns-server)* Evict future-dated packets by receive time - ([7aaf005](https://github.com/n0-computer/iroh/commit/7aaf0051bbfed3c200b3244d3ce42073d5c37dfb))
+- *(iroh-dns-server)* Key the smart rate limit on the forwarded client IP - ([b414541](https://github.com/n0-computer/iroh/commit/b4145413d5dbd5d836f0e0562f27fc3425012afd))
+- *(iroh-dns-server)* Copy request body chunks as they arrive - ([a9fecda](https://github.com/n0-computer/iroh/commit/a9fecdacec74ef2ebd275e0e3c6c516975c956b7))
+- *(iroh-dns-server)* Answer missing records from the cached zone - ([181e048](https://github.com/n0-computer/iroh/commit/181e048ca8045db9056ffda6a468fc04ddf6dbcb))
+- *(iroh-dns-server)* Copy the cached RRset instead of re-inserting its records per query - ([87b043d](https://github.com/n0-computer/iroh/commit/87b043df57af991c2b34793cd45ecf1662d25afd))
+- Make CI on next green again - ([c2fa23e](https://github.com/n0-computer/iroh/commit/c2fa23e267e35125173cf1eb36cb52bbf2d91f75))
+
+### ⚙️ Miscellaneous Tasks
+
+- Fix deny, semver, and hickory breakages ([#4714](https://github.com/n0-computer/iroh/issues/4714)) - ([185ccf5](https://github.com/n0-computer/iroh/commit/185ccf572691326eee2fb4ce2e11a12acc0f3aa6))
+
+### Deps
+
+- Bump tokio-rustls-acme and axum-server ([#4721](https://github.com/n0-computer/iroh/issues/4721)) - ([85e8070](https://github.com/n0-computer/iroh/commit/85e8070ee8163eaa0d377721d55464696c368d34))
+
+
+## [1.5.0](https://github.com/n0-computer/iroh/compare/v1.4.2..1.5.0) - 2026-11-19
+
+### ⚙️ Miscellaneous Tasks
+
+- *(*)* Dependabot updates ([#4652](https://github.com/n0-computer/iroh/issues/4652)) - ([3e9a854](https://github.com/n0-computer/iroh/commit/3e9a854c3292d2fe5958294674b604331d8a350a))
+- *(iroh-dns-server)* Update n0-mainline to 0.8.0 ([#4698](https://github.com/n0-computer/iroh/issues/4698)) - ([8797f94](https://github.com/n0-computer/iroh/commit/8797f944ecd198b4293baa46782c95c7db2755e5))
+
+### Deps
+
+- Upgrade noq, tokio-rustls-acme, and patchbay deps ([#4701](https://github.com/n0-computer/iroh/issues/4701)) - ([7a863f1](https://github.com/n0-computer/iroh/commit/7a863f1b917213da7c1a8e865b35f403a0fc8072))
+
+
+## [1.4.2](https://github.com/n0-computer/iroh/compare/v1.4.1..1.4.2) - 2026-11-19
+
+
 ## [1.4.1](https://github.com/n0-computer/iroh/compare/v1.4.0..1.4.1) - 2026-10-21
 
 ### ⚙️ Miscellaneous Tasks

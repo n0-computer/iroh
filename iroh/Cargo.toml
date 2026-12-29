@@ -1,6 +1,6 @@
 [package]
 name = "iroh"
-version = "1.5.0"
+version = "1.7.0"
 edition = "2024"
 readme = "README.md"
 description = "p2p quic connections dialed by public key"
@@ -31,25 +31,25 @@ derive_more = { version = "2.0.1", features = ["debug", "display", "from", "try_
 ed25519-dalek = { version = ">=3.0.0-rc.0,<4.0.0", features = ["serde", "rand_core", "zeroize", "pkcs8", "pem"] }
 http = "1"
 ipnet = "2"
-iroh-base = { version = "1.4.1", default-features = false, features = ["key", "relay"], path = "../iroh-base" }
-iroh-dns = { version = "1.4.1", path = "../iroh-dns" }
-iroh-relay = { version = "1.4.1", path = "../iroh-relay", default-features = false }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"], path = "../iroh-base" }
+iroh-dns = { version = "1.7.0", path = "../iroh-dns" }
+iroh-relay = { version = "1.7.0", path = "../iroh-relay", default-features = false }
 n0-future = "0.3"
 n0-error = "1.0.0"
-n0-watcher = "1.0.0"
-netwatch = "0.20.0"
+n0-watcher = "1.0.1"
+netwatch = "0.20.3"
 papaya = { version = "0.2.3", default-features = false }
 pin-project = "1"
 portable-atomic = "1"
-noq = { version = "1.4.0", default-features = false, features = ["rustls"] }
-noq-proto = { version = "1.4.0", default-features = false }
-noq-udp = { version = "1.4.0", default-features = false }
+noq = { version = "1.7.0", default-features = false, features = ["rustls"] }
+noq-proto = { version = "1.7.0", default-features = false }
+noq-udp = { version = "1.7.0", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rustc-hash = "2"
 rustls = { version = "0.23.46", default-features = false }
 serde = { version = "1.0.219", features = ["derive", "rc"] }
-simple-dns = { version = "0.12", optional = true }
+simple-dns = { version = "0.13", optional = true }
 smallvec = "1.11.1"
 strum = { version = "0.28", features = ["derive"] }
 tokio = { version = "1.44.1", features = [
@@ -74,8 +74,8 @@ axum = { version = "0.8", optional = true }
 
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-portmapper = { version = "0.20.0", optional = true, default-features = false }
-noq = { version = "1.4.0", default-features = false, features = ["runtime-tokio", "rustls"] }
+portmapper = { version = "0.20.2", optional = true, default-features = false }
+noq = { version = "1.7.0", default-features = false, features = ["runtime-tokio", "rustls"] }
 tokio = { version = "1", features = [
     "io-util",
     "macros",
@@ -101,7 +101,7 @@ postcard = { version = "1.1.1", features = ["use-std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand_chacha = "0.10"
 chrono = "0.4.43"
-simple-dns = "0.12"
+simple-dns = "0.13"
 
 # *non*-wasm-in-browser test/dev dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
@@ -121,7 +121,7 @@ tokio = { version = "1", features = [
     "test-util",
 ] }
 serde_json = "1"
-iroh-relay = { version = "1.4.1", path = "../iroh-relay", default-features = false, features = ["test-utils", "server"] }
+iroh-relay = { version = "1.7.0", path = "../iroh-relay", default-features = false, features = ["test-utils", "server"] }
 n0-tracing-test = "0.3"
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = [
@@ -129,7 +129,7 @@ tracing-subscriber = { version = "0.3", features = [
 ] }
 indicatif = { version = "0.18", features = ["tokio"] }
 parse-size = { version = "1.1.0", features = ['std'] }
-iroh-base = { version = "1.4.1", default-features = false, features = ["key", "relay"], path = "../iroh-base" }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"], path = "../iroh-base" }
 console = { version = "0.16" }
 
 # wasm-in-browser test/dev dependencies
@@ -140,14 +140,14 @@ wasm-bindgen-test = "0.3.62"
 # patchbay netsim test dependencies (linux only)
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ctor = "1.0"
-patchbay = { version = "0.7", features = ["iroh-metrics"] }
+patchbay = { version = "0.8", features = ["iroh-metrics"] }
 testdir = "0.10"
 
 [build-dependencies]
 cfg_aliases = { version = "0.2.2" }
 
 [features]
-default = ["metrics", "fast-apple-datapath", "portmapper", "tls-ring"]
+default = ["metrics", "fast-apple-datapath", "portmapper", "tls-ring-ml-kem"]
 portmapper = ["dep:portmapper"]
 metrics = ["iroh-metrics/metrics", "iroh-relay/metrics"]
 test-utils = ["iroh-relay/test-utils", "iroh-relay/server", "dep:axum", "dep:simple-dns"]
@@ -158,8 +158,11 @@ qlog = ["noq/qlog"]
 fast-apple-datapath = ["noq/fast-apple-datapath"]
 # Use ring as the crypto backend.
 tls-ring = ["noq/ring", "iroh-relay/tls-ring", "iroh-dns/tls-ring"]
-# Use aws-lc-rs as the crypto backend, unless `ring` is also enabled.
-tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs"]
+# prefer the post-quantum hybrid key exchange X25519MLKEM768, with ML-KEM implemented in
+# pure Rust. Implies `tls-ring`.
+tls-ring-ml-kem = ["tls-ring", "noq/ring-ml-kem", "iroh-relay/tls-ring-ml-kem"]
+# Use aws-lc-rs as the crypto backend, even if `ring` is also enabled.
+tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs", "rustls/prefer-post-quantum"]
 # Unstable: Custom transport API (may change without notice)
 unstable-custom-transports = []
 # Unstable: API to access an endpoint's NetReport (may change without notice)
@@ -244,12 +247,8 @@ name = "incoming-filter"
 required-features = []
 
 [[example]]
-name = "pq-only-key-exchange"
-required-features = ["tls-aws-lc-rs"]
-
-[[example]]
-name = "prefer-pq-key-exchange"
-required-features = ["tls-aws-lc-rs"]
+name = "hybrid-key-exchange-only"
+required-features = []
 
 [[example]]
 name = "home-relay-status"

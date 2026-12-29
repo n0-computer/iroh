@@ -1,4 +1,4 @@
-pkarr_put_rate_limit = "smart"
+pkarr_put_rate_limit = "simple"
 
 [https]
 port = 443

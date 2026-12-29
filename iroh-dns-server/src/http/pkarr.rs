@@ -2,7 +2,7 @@ use axum::{
     extract::{Path, State},
     response::IntoResponse,
 };
-use bytes::Bytes;
+use bytes::BytesMut;
 use http::{StatusCode, header};
 use iroh_base::PublicKey;
 use iroh_dns::pkarr::SignedPacket;
@@ -11,10 +11,13 @@ use tracing::info;
 use super::error::AppError;
 use crate::{state::AppState, store::PacketSource, util::PublicKeyBytes};
 
+/// The size of the largest valid request body, a signed packet without its public key.
+pub(super) const MAX_BODY_SIZE: usize = SignedPacket::MAX_BYTES - PublicKey::LENGTH;
+
 pub(super) async fn put(
     State(state): State<AppState>,
     Path(key): Path<String>,
-    body: Bytes,
+    body: BytesMut,
 ) -> Result<impl IntoResponse, AppError> {
     let public_key = PublicKey::from_z32(&key)
         .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, Some(format!("invalid key: {e}"))))?;

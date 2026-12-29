@@ -1,6 +1,8 @@
 use std::{
     io,
     num::NonZeroU16,
+    pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -12,8 +14,8 @@ use n0_future::{
     task::{self, AbortOnDropHandle},
 };
 use n0_watcher::Watcher as _;
-use tokio::sync::mpsc;
-use tokio_util::sync::{CancellationToken, PollSender};
+use tokio::sync::{Notify, futures::OwnedNotified, mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info_span, warn};
 
 use super::{RecvInfo, Transmit};
@@ -34,7 +36,7 @@ pub(crate) struct RelayTransport {
     /// Queue to receive datagrams from relays for [`noq::AsyncUdpSocket::poll_recv`].
     relay_datagram_recv_queue: mpsc::Receiver<RelayRecvDatagram>,
     /// Channel on which to send datagrams via a relay server.
-    relay_datagram_send_channel: mpsc::Sender<RelaySendItem>,
+    relay_datagram_send_channel: RelaySender,
     /// A datagram from the last poll_recv that didn't quite fit our buffers.
     pending_item: Option<RelayRecvDatagram>,
     actor_sender: mpsc::Sender<RelayActorMessage>,
@@ -51,7 +53,7 @@ impl std::fmt::Display for RelayTransport {
 
 impl RelayTransport {
     pub(crate) fn new(config: RelayActorConfig, cancel_token: CancellationToken) -> Self {
-        let (relay_datagram_send_tx, relay_datagram_send_rx) = mpsc::channel(256);
+        let (relay_datagram_send_tx, relay_datagram_send_rx) = RelaySender::channel(256);
 
         let (relay_datagram_recv_tx, relay_datagram_recv_rx) = mpsc::channel(512);
 
@@ -83,9 +85,7 @@ impl RelayTransport {
     }
 
     pub(crate) fn create_sender(&self) -> RelaySender {
-        RelaySender {
-            sender: PollSender::new(self.relay_datagram_send_channel.clone()),
-        }
+        self.relay_datagram_send_channel.clone()
     }
 
     pub(super) fn poll_recv(
@@ -288,15 +288,42 @@ impl RelayNetworkChangeSender {
     }
 }
 
+// TODO: Consider removing this wakeup machinery once noq supports multiple sockets.
 /// Sender to send datagrams to the [`RelayActor`].
 ///
 /// This includes the waker coordination required to support [`noq::UdpSender::poll_send`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct RelaySender {
-    sender: PollSender<RelaySendItem>,
+    sender: mpsc::Sender<RelaySendItem>,
+    /// Wakes the waiting senders whenever the [`RelaySendReceiver`] frees a slot.
+    space: Arc<Notify>,
+    /// Registration for a wakeup once the full queue frees a slot.
+    waiting: Option<Pin<Box<OwnedNotified>>>,
+}
+
+impl Clone for RelaySender {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            space: self.space.clone(),
+            waiting: None,
+        }
+    }
 }
 
 impl RelaySender {
+    /// Creates a queue of `capacity` datagrams for the [`RelayActor`] to send.
+    pub(super) fn channel(capacity: usize) -> (Self, RelaySendReceiver) {
+        let (sender, receiver) = mpsc::channel(capacity);
+        let space = Arc::new(Notify::new());
+        let sender = Self {
+            sender,
+            space: space.clone(),
+            waiting: None,
+        };
+        (sender, RelaySendReceiver { receiver, space })
+    }
+
     pub(super) fn is_valid_send_addr(&self, _url: &RelayUrl, _endpoint_id: &EndpointId) -> bool {
         true
     }
@@ -308,27 +335,59 @@ impl RelaySender {
         dest_endpoint: EndpointId,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
-        match ready!(self.sender.poll_reserve(cx)) {
-            Ok(()) => {
-                let contents = datagrams_from_transmit(transmit);
-                let item = RelaySendItem {
-                    remote_endpoint: dest_endpoint,
-                    url: dest_url.clone(),
-                    datagrams: contents,
-                };
-                match self.sender.send_item(item) {
-                    Ok(()) => Poll::Ready(Ok(())),
-                    Err(_err) => Poll::Ready(Err(io::Error::new(
+        loop {
+            match self.sender.try_reserve() {
+                Ok(permit) => {
+                    self.waiting = None;
+                    permit.send(RelaySendItem {
+                        remote_endpoint: dest_endpoint,
+                        url: dest_url,
+                        datagrams: datagrams_from_transmit(transmit),
+                    });
+                    return Poll::Ready(Ok(()));
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         "channel to actor is closed",
-                    ))),
+                    )));
                 }
             }
-            Err(_err) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "channel to actor is closed",
-            ))),
+            // Callers may drop the transmit on Pending, so waiting must not reserve a slot.
+            match &mut self.waiting {
+                // The next try catches a slot freed before this registration.
+                None => self.waiting = Some(Box::pin(self.space.clone().notified_owned())),
+                Some(waiting) => {
+                    ready!(waiting.as_mut().poll(cx));
+                    self.waiting = None;
+                }
+            }
         }
+    }
+}
+
+/// Receiver of the datagrams queued by [`RelaySender`]s.
+#[derive(Debug)]
+pub(super) struct RelaySendReceiver {
+    receiver: mpsc::Receiver<RelaySendItem>,
+    space: Arc<Notify>,
+}
+
+impl RelaySendReceiver {
+    /// Receives the next queued datagram and wakes the senders waiting for a slot.
+    pub(super) async fn recv(&mut self) -> Option<RelaySendItem> {
+        let item = self.receiver.recv().await;
+        self.space.notify_waiters();
+        item
+    }
+}
+
+impl Drop for RelaySendReceiver {
+    fn drop(&mut self) {
+        // Close before waking, or a woken sender can find the queue full and wait forever.
+        self.receiver.close();
+        self.space.notify_waiters();
     }
 }
 
@@ -371,20 +430,6 @@ mod tests {
 
     use super::*;
     use crate::{defaults::staging, dns::DnsResolver, socket::transports::Addr};
-
-    impl RelaySender {
-        pub(in crate::socket::transports) fn bounded_for_test(
-            capacity: usize,
-        ) -> (RelaySender, mpsc::Receiver<RelaySendItem>) {
-            let (sender, receiver) = mpsc::channel(capacity);
-            (
-                RelaySender {
-                    sender: PollSender::new(sender),
-                },
-                receiver,
-            )
-        }
-    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_relay_datagram_queue() {
@@ -443,6 +488,7 @@ mod tests {
             secret_key: SecretKey::from_bytes(&[7u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -590,6 +636,83 @@ mod tests {
                 1,
                 "empty queue must not self-wake"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn woken_sender_waits_again_when_another_takes_the_slot() {
+        let (mut first, mut receiver) = RelaySender::channel(1);
+        let mut second = first.clone();
+        let url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let dest = SecretKey::from_bytes(&[1u8; 32]).public();
+        let transmit = Transmit {
+            ecn: None,
+            contents: b"datagram",
+            segment_size: None,
+        };
+        let wakes = Arc::new(WakeCounter::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(
+            first
+                .poll_send(&mut cx, url.clone(), dest, &transmit)
+                .is_ready()
+        );
+        assert!(
+            first
+                .poll_send(&mut cx, url.clone(), dest, &transmit)
+                .is_pending()
+        );
+        assert!(
+            second
+                .poll_send(&mut cx, url.clone(), dest, &transmit)
+                .is_pending()
+        );
+        receiver.recv().await.unwrap();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        assert!(
+            first
+                .poll_send(&mut cx, url.clone(), dest, &transmit)
+                .is_ready()
+        );
+        assert!(second.poll_send(&mut cx, url, dest, &transmit).is_pending());
+    }
+
+    #[test]
+    fn waiting_senders_fail_once_receiver_drops() {
+        let (mut first, receiver) = RelaySender::channel(1);
+        let mut second = first.clone();
+        let url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let dest = SecretKey::from_bytes(&[1u8; 32]).public();
+        let transmit = Transmit {
+            ecn: None,
+            contents: b"datagram",
+            segment_size: None,
+        };
+        let wakes = Arc::new(WakeCounter::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(
+            first
+                .poll_send(&mut cx, url.clone(), dest, &transmit)
+                .is_ready()
+        );
+        for sender in [&mut first, &mut second] {
+            assert!(
+                sender
+                    .poll_send(&mut cx, url.clone(), dest, &transmit)
+                    .is_pending()
+            );
+        }
+        drop(receiver);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        for sender in [&mut first, &mut second] {
+            assert!(matches!(
+                sender.poll_send(&mut cx, url.clone(), dest, &transmit),
+                Poll::Ready(Err(_))
+            ));
         }
     }
 }

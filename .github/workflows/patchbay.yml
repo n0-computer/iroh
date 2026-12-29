@@ -43,7 +43,7 @@ jobs:
         continue-on-error: true
       - uses: $/.github/workflows/sccache-probe
       - name: Install cargo-make and cargo-nextest
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
           tool: nextest@${{ env.NEXTEST_VERSION }},cargo-make
 

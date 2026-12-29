@@ -107,6 +107,7 @@ pub(crate) mod server {
             transport_config
                 .max_concurrent_uni_streams(0_u8.into())
                 .max_concurrent_bidi_streams(0_u8.into())
+                .datagram_receive_buffer_size(None)
                 // enable sending quic address discovery frames
                 .send_observed_address_reports(true);
 
@@ -292,6 +293,9 @@ impl QuicClient {
         // timeout (set to 30s by default).
         transport.initial_rtt(Duration::from_millis(111));
         transport.receive_observed_address_reports(true);
+        transport.max_concurrent_uni_streams(0_u8.into());
+        transport.max_concurrent_bidi_streams(0_u8.into());
+        transport.datagram_receive_buffer_size(None);
 
         // keep it alive
         transport.keep_alive_interval(Some(Duration::from_secs(25)));
@@ -411,6 +415,33 @@ mod tests {
         quic_server.shutdown().await;
 
         assert_eq!(client_addr, addr);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(feature = "test-utils")]
+    async fn qad_server_accepts_no_datagrams() -> Result {
+        use super::server::QuicServer;
+
+        let host: Ipv4Addr = "127.0.0.1".parse().unwrap();
+        let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
+        let bind_addr = SocketAddr::new(host.into(), 0);
+        let quic_server = QuicServer::spawn(bind_addr, server_config, Default::default())?;
+
+        let client_endpoint =
+            noq::Endpoint::client(SocketAddr::new(host.into(), 0)).std_context("client")?;
+        let client_config = crate::tls::make_dangerous_client_config();
+        let quic_client = QuicClient::new(client_endpoint.clone(), client_config);
+        let conn = quic_client
+            .create_conn(quic_server.bind_addr(), &host.to_string())
+            .await?;
+
+        assert_eq!(conn.max_datagram_size(), None);
+
+        conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+        client_endpoint.wait_idle().await;
+        quic_server.shutdown().await;
         Ok(())
     }
 
@@ -553,6 +584,39 @@ mod tests {
             .std_context("timeout")?
             .std_context("server task")??;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(feature = "test-utils")]
+    async fn qad_client_accepts_no_streams() -> Result {
+        use n0_future::future::now_or_never;
+
+        let (_, mut server_crypto) =
+            super::super::server::testing::self_signed_tls_certs_and_config();
+        server_crypto.alpn_protocols = vec![ALPN_QUIC_ADDR_DISC.to_vec()];
+        let server_config = noq::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(server_crypto).std_context("config")?,
+        ));
+        let server = noq::Endpoint::server(server_config, (Ipv4Addr::LOCALHOST, 0).into())
+            .std_context("server")?;
+        let server_addr = server.local_addr().std_context("local addr")?;
+
+        let client_endpoint =
+            noq::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).std_context("client")?;
+        let client_config = crate::tls::make_dangerous_client_config();
+        let quic_client = QuicClient::new(client_endpoint.clone(), client_config);
+        let (client_conn, server_conn) =
+            tokio::join!(quic_client.create_conn(server_addr, "localhost"), async {
+                server.accept().await.expect("missing conn").await
+            });
+        let _client_conn = client_conn?;
+        let server_conn = server_conn.std_context("accept")?;
+
+        assert!(now_or_never(server_conn.open_uni()).is_none());
+        assert!(now_or_never(server_conn.open_bi()).is_none());
+        assert!(server_conn.max_datagram_size().is_none());
         Ok(())
     }
 }

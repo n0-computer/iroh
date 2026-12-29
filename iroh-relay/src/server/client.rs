@@ -216,7 +216,7 @@ impl Client {
         status: Status,
     ) -> Result<(), TrySendError<RelayToClientMsg>> {
         let message = match self.protocol_version {
-            ProtocolVersion::V2 => RelayToClientMsg::Status(status),
+            ProtocolVersion::V2 | ProtocolVersion::V3 => RelayToClientMsg::Status(status),
             ProtocolVersion::V1 => RelayToClientMsg::Health {
                 problem: status.to_string(),
             },
@@ -385,14 +385,14 @@ where
                 _ = done.cancelled() => {
                     trace!("actor loop cancelled, exiting");
                     // final flush
-                    self.stream.flush().await.map_err(|_| e!(RunError::Flush))?;
+                    self.flush().await.map_err(|_| e!(RunError::Flush))?;
                     break;
                 }
                 limited = rate_limited_signal(&mut self.rate_limited), if !rate_limit_notified => {
                     // Notify the client once per connection.
                     // V1 clients are not notified.
                     rate_limit_notified = true;
-                    if limited && self.protocol_version == ProtocolVersion::V2 {
+                    if limited && self.protocol_version >= ProtocolVersion::V2 {
                         debug!("connection is rate-limited, notifying client");
                         self.write_frame(RelayToClientMsg::Status(Status::RateLimited))
                             .await
@@ -436,10 +436,7 @@ where
                 }
             }
 
-            self.stream
-                .flush()
-                .await
-                .map_err(|_| e!(RunError::TickFlush))?;
+            self.flush().await.map_err(|_| e!(RunError::TickFlush))?;
         }
         Ok(())
     }
@@ -449,6 +446,14 @@ where
     /// Errors if the send does not happen within the `timeout` duration
     async fn write_frame(&mut self, frame: RelayToClientMsg) -> Result<(), WriteFrameError> {
         tokio::time::timeout(self.timeout, self.stream.send(frame)).await??;
+        Ok(())
+    }
+
+    /// Flushes the connection.
+    ///
+    /// Errors if the flush does not happen within the `timeout` duration
+    async fn flush(&mut self) -> Result<(), WriteFrameError> {
+        tokio::time::timeout(self.timeout, self.stream.flush()).await??;
         Ok(())
     }
 
@@ -515,7 +520,7 @@ where
                 if let Err(err @ ForwardPacketError { .. }) =
                     self.handle_frame_send_packet(dst_key, datagrams)
                 {
-                    warn!("failed to handle send packet frame: {err:#}");
+                    debug!("failed to handle send packet frame: {err:#}");
                 }
                 self.metrics.bytes_recv.inc_by(packet_len as u64);
             }
@@ -559,7 +564,7 @@ pub(crate) enum SendError {
 #[stack_error(derive, add_meta)]
 #[error("failed to forward packet: {reason:?}")]
 pub struct ForwardPacketError {
-    reason: SendError,
+    pub(crate) reason: SendError,
 }
 
 /// Tracks how many unique endpoints have been seen during the last day.
@@ -747,6 +752,72 @@ mod tests {
         config.write_timeout = Duration::from_secs(1);
         config.channel_capacity = 10;
         (config, Conn::test(client, protocol_version))
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn actor_exits_when_client_leaves_pongs_unread() -> Result {
+        let key = SecretKey::from_bytes(&[1u8; 32]).public();
+        let (server, client) = tokio::io::duplex(1024);
+        let mut config = Config::new(
+            OnDisconnectGuard::empty(key),
+            ServerRelayedStream::test(server),
+            ProtocolVersion::V2,
+        );
+        config.write_timeout = Duration::from_secs(1);
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        clients.register(config, metrics.clone());
+
+        let mut ws = tokio_websockets::ClientBuilder::new().take_over(client);
+        for _ in 0..64 {
+            ws.send(tokio_websockets::Message::ping(vec![0u8; 125]))
+                .await
+                .ok();
+        }
+        let pong = ClientToRelayMsg::Pong([0u8; 8]).to_bytes().freeze();
+        ws.send(tokio_websockets::Message::binary(pong)).await.ok();
+
+        tokio::time::timeout(PING_INTERVAL - Duration::from_secs(1), async {
+            while metrics.disconnects.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .std_context("actor still running")?;
+
+        clients.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn shutdown_completes_while_client_leaves_pongs_unread() -> Result {
+        let key = SecretKey::from_bytes(&[2u8; 32]).public();
+        let (server, client) = tokio::io::duplex(1024);
+        let mut config = Config::new(
+            OnDisconnectGuard::empty(key),
+            ServerRelayedStream::test(server),
+            ProtocolVersion::V2,
+        );
+        config.write_timeout = Duration::from_secs(1);
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        clients.register(config, metrics.clone());
+
+        let mut ws = tokio_websockets::ClientBuilder::new().take_over(client);
+        for _ in 0..12 {
+            ws.send(tokio_websockets::Message::ping(vec![0u8; 125]))
+                .await
+                .ok();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(metrics.disconnects.get(), 0);
+
+        tokio::time::timeout(Duration::from_secs(10), clients.shutdown())
+            .await
+            .std_context("shutdown waits on the client")?;
+        Ok(())
     }
 
     #[tokio::test]
