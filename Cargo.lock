@@ -2292,6 +2292,7 @@ dependencies = [
  "serde_json",
  "simple-dns",
  "smallvec",
+ "socket2",
  "strum",
  "testdir",
  "time",
