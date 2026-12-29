@@ -16,6 +16,8 @@ pub struct Metrics {
     pub send_ipv6: Counter,
     /// Number of bytes sent over the relay transport.
     pub send_relay: Counter,
+    /// Number of datagrams dropped because the send queue of a relay connection was full.
+    pub send_relay_queue_full: Counter,
 
     /// Number of data bytes received over the relay transport.
     pub recv_data_relay: Counter,

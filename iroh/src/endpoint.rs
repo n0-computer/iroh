@@ -25,7 +25,7 @@ use n0_error::{AnyError, e, ensure, stack_error};
 use n0_watcher::Watcher;
 use pin_project::pin_project;
 use tokio_util::sync::WaitForCancellationFutureOwned;
-use tracing::{Instrument, Span, debug, event, info_span, instrument, warn};
+use tracing::{Instrument, Span, debug, event, instrument, warn};
 use url::Url;
 
 #[cfg(feature = "unstable-custom-transports")]
@@ -142,6 +142,7 @@ pub struct Builder {
     addr_filter: Option<AddrFilter>,
     proxy_url: Option<Url>,
     ca_tls_config: Option<CaTlsConfig>,
+    min_relay_protocol_version: crate::RelayProtocolVersion,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
     transports: Vec<TransportConfig>,
@@ -213,6 +214,7 @@ impl Builder {
             addr_filter: None,
             proxy_url: None,
             ca_tls_config: None,
+            min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
@@ -231,21 +233,21 @@ impl Builder {
     // # The final constructor that everyone needs.
 
     /// Binds the endpoint.
+    #[instrument(name = "endpoint", skip_all, fields(id))]
     pub async fn bind(self) -> Result<Endpoint, BindError> {
         let secret_key = self.secret_key.unwrap_or_else(SecretKey::generate);
+        tracing::Span::current().record(
+            "id",
+            tracing::field::display(secret_key.public().fmt_short()),
+        );
 
         let crypto_provider = self
             .crypto_provider
             .ok_or_else(|| e!(BindError::InvalidCryptoProvider))?;
-
         let token_key = Arc::new(
             RustlsTokenKey::new(&mut rand::rng(), &crypto_provider)
                 .ok_or_else(|| e!(BindError::InvalidCryptoProvider))?,
         );
-
-        let span = info_span!("endpoint", id = %secret_key.public().fmt_short());
-        let _guard = span.enter();
-
         let tls_config = tls::TlsConfig::new(
             secret_key.clone(),
             self.max_tls_tickets,
@@ -260,9 +262,7 @@ impl Builder {
             token_store: Arc::new(noq::TokenMemoryCache::default()),
         };
         let server_config = static_config.create_server_config(self.alpn_protocols);
-
         let metrics = EndpointMetrics::default();
-
         let tls_config = self
             .ca_tls_config
             .unwrap_or_default()
@@ -282,6 +282,7 @@ impl Builder {
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
             proxy_url: self.proxy_url,
+            min_relay_protocol_version: self.min_relay_protocol_version,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             server_config,
@@ -633,6 +634,33 @@ impl Builder {
         self
     }
 
+    /// Sets the minimum relay protocol version allowed during negotiation.
+    ///
+    /// Defaults to [`RelayProtocolVersion::OLDEST`](crate::RelayProtocolVersion::OLDEST).
+    /// Older protocol versions may have weaker security or fewer features: before
+    /// [`RelayProtocolVersion::V3`](crate::RelayProtocolVersion::V3), for example, a
+    /// malicious relay this endpoint connects to can replay its handshake signature to
+    /// another relay and disconnect it there.
+    ///
+    /// Raising the minimum prevents connecting to relays that do not support it (v3 requires
+    /// iroh-relay 1.6.0 or later with relay URLs configured), including the home relays of
+    /// remote endpoints this endpoint dials. [`RelayStatus::is_protocol_incompatible`]
+    /// reports home relays that support none of the versions this endpoint offers.
+    ///
+    /// ```no_run
+    /// # #[cfg(with_crypto_provider)]
+    /// # {
+    /// use iroh::{Endpoint, RelayProtocolVersion, endpoint::presets};
+    ///
+    /// let builder =
+    ///     Endpoint::builder(presets::N0).min_relay_protocol_version(RelayProtocolVersion::V3);
+    /// # }
+    /// ```
+    pub fn min_relay_protocol_version(mut self, version: crate::RelayProtocolVersion) -> Self {
+        self.min_relay_protocol_version = version;
+        self
+    }
+
     /// Removes all Address Lookup services from the builder.
     ///
     /// If no Address Lookup is set, connecting to an endpoint without providing its
@@ -815,6 +843,37 @@ impl Builder {
     /// need to be called.
     ///
     /// If none of these features are set, then calling this function in the builder is mandatory.
+    ///
+    /// # Example
+    ///
+    /// Restrict the TLS key exchange to only the post-quantum hybrid group X25519MLKEM768,
+    /// using `aws-lc-rs`:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "tls-aws-lc-rs")]
+    /// # {
+    /// # #[tokio::main]
+    /// # async fn main() -> n0_error::Result<()> {
+    /// use std::sync::Arc;
+    ///
+    /// use iroh::{Endpoint, endpoint::presets};
+    /// use rustls::crypto::{CryptoProvider, aws_lc_rs};
+    ///
+    /// let provider = CryptoProvider {
+    ///     kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+    ///     ..aws_lc_rs::default_provider()
+    /// };
+    /// let endpoint = Endpoint::builder(presets::N0)
+    ///     .crypto_provider(Arc::new(provider))
+    ///     .bind()
+    ///     .await?;
+    /// # Ok(()) }
+    /// # }
+    /// ```
+    ///
+    /// Every TLS connection of this endpoint then requires X25519MLKEM768: connections to
+    /// other endpoints, but also to relays and other HTTPS services. A handshake with a peer
+    /// that does not support the group fails.
     pub fn crypto_provider(mut self, crypto_provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
         self.crypto_provider = Some(crypto_provider);
         self
@@ -1443,9 +1502,11 @@ impl Endpoint {
     /// See [`RelayStatus`] for the information available on each entry.
     ///
     /// This may be used to observe connection failures to the home relay:
-    /// [`RelayStatus::last_error`] reports the most recent error, and
-    /// [`RelayStatus::auth_denied_reason`] singles out the case of the relay
-    /// server denying the endpoint's authentication.
+    /// [`RelayStatus::last_error`] reports the most recent error, while
+    /// [`RelayStatus::auth_denied_reason`] and
+    /// [`RelayStatus::is_protocol_incompatible`] single out the relay server
+    /// denying the endpoint's authentication and the relay supporting none of
+    /// the relay protocol versions the endpoint offers.
     ///
     /// The returned watcher only becomes disconnected once the last clone of
     /// the [`Endpoint`] is dropped. Closing the endpoint does not disconnect
@@ -1548,6 +1609,14 @@ impl Endpoint {
     /// The config is based on the trust anchors set via [`Builder::ca_tls_config`].
     pub fn tls_config(&self) -> &rustls::ClientConfig {
         &self.inner.tls_config
+    }
+
+    /// Returns the proxy that HTTP(S) traffic is sent through, if any.
+    ///
+    /// The pkarr publisher and resolver send their HTTP requests through it.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn proxy_url(&self) -> Option<&Url> {
+        self.inner.proxy_url.as_ref()
     }
 
     /// Returns the Address Lookup service, if configured.
@@ -1986,9 +2055,9 @@ impl RelayStatus {
     ///
     /// The error is meant to be logged or displayed, not matched on: it is an
     /// [`AnyError`] wrapping a chain of private error types, none of which are
-    /// covered by semver guarantees. Use [`Self::auth_denied_reason`] to
-    /// distinguish the one failure that usually calls for a different reaction
-    /// than retrying.
+    /// covered by semver guarantees. Use [`Self::auth_denied_reason`] and
+    /// [`Self::is_protocol_incompatible`] to distinguish the failures that
+    /// usually call for a different reaction than retrying.
     pub fn last_error(&self) -> Option<&AnyError> {
         self.state.last_failure().map(RelayConnectionFailure::error)
     }
@@ -2031,6 +2100,26 @@ impl RelayStatus {
         self.state
             .last_failure()
             .and_then(RelayConnectionFailure::auth_denied_reason)
+    }
+
+    /// Returns `true` if the relay server supports none of the relay protocol versions this
+    /// endpoint offers.
+    ///
+    /// The endpoint offers the versions at or above [`Builder::min_relay_protocol_version`].
+    /// The relay may not support that minimum yet, or it may no longer accept the versions
+    /// this endpoint supports. Like [`Self::auth_denied_reason`], this will not usually
+    /// resolve itself: the endpoint keeps retrying with a backoff, but only changing the
+    /// relay or this endpoint lets it connect.
+    ///
+    /// Relay servers report this since iroh-relay 1.6.0. Older relays reject such a
+    /// connection with an unspecific error, which only [`Self::last_error`] reports.
+    ///
+    /// `wasm_browser` builds never return `true` because the browser WebSocket API hides
+    /// the HTTP status. The failure surfaces instead as `ConnectError::Websocket`.
+    pub fn is_protocol_incompatible(&self) -> bool {
+        self.state
+            .last_failure()
+            .is_some_and(RelayConnectionFailure::is_protocol_incompatible)
     }
 }
 
@@ -2123,7 +2212,7 @@ mod tests {
     use iroh_base::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
     use iroh_dns::endpoint_info::UserData;
     use iroh_relay::{RelayConfig, RelayQuicConfig, server::Access, tls::CaTlsConfig};
-    use n0_error::{AnyError as Error, Result, StdResultExt};
+    use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
     use n0_future::{BufferedStreamExt, StreamExt, future::now_or_never, stream, time};
     use n0_tracing_test::traced_test;
     use n0_watcher::Watcher;
@@ -2610,12 +2699,10 @@ mod tests {
             send.write_all(b"hello").await.anyerr()?;
             let mut paths = conn.paths_stream();
             info!("Waiting for direct connection");
-            while let Some(infos) = paths.next().await {
-                info!(?infos, "new PathInfos");
-                if infos.iter().any(|info| info.is_ip()) {
-                    break;
-                }
-            }
+            paths
+                .wait_any(|path| path.is_ip())
+                .await
+                .context("path stream ended")?;
             info!("Have direct connection");
             #[cfg(feature = "metrics")]
             {
@@ -2715,17 +2802,13 @@ mod tests {
             send.write_all(b"hello").await.anyerr()?;
             let mut paths = conn.paths_stream();
             info!("Waiting for connection");
-            'outer: while let Some(infos) = paths.next().await {
-                info!(?infos, "new PathInfos");
-                for info in infos.iter() {
-                    if info.is_ip() {
-                        panic!("should not happen: {:?}", info);
-                    }
-                    if info.is_relay() {
-                        break 'outer;
-                    }
-                }
-            }
+            paths
+                .wait_any(|path| {
+                    assert!(!path.is_ip(), "unexpected IP path: {path:?}");
+                    path.is_relay()
+                })
+                .await
+                .context("path stream ended")?;
             info!("Have relay connection");
 
             send.write_all(b"close please").await.anyerr()?;
@@ -2820,17 +2903,14 @@ mod tests {
             assert!(path_info.iter().next().unwrap().is_ip());
 
             let mut paths = conn.paths_stream();
-            time::timeout(Duration::from_secs(5), async move {
-                while let Some(infos) = paths.next().await {
-                    info!(?infos, "new PathInfos");
-                    if infos.iter().any(|info| info.is_relay()) {
-                        info!("client has a relay path");
-                        break;
-                    }
-                }
-            })
+            time::timeout(
+                Duration::from_secs(5),
+                paths.wait_any(|path| path.is_relay()),
+            )
             .await
-            .anyerr()?;
+            .anyerr()?
+            .context("path stream ended")?;
+            info!("client has a relay path");
 
             // wait for the server to signal it has the relay connection
             let mut stream = conn.accept_uni().await.anyerr()?;
@@ -2867,17 +2947,14 @@ mod tests {
             // we just want to wait so we get to see all the mechanics of the connection
             // being added on this side too.
             let mut paths = conn.paths_stream();
-            time::timeout(Duration::from_secs(5), async move {
-                while let Some(infos) = paths.next().await {
-                    info!(?infos, "new PathInfos");
-                    if infos.iter().any(|path| path.is_relay()) {
-                        info!("server has a relay path");
-                        break;
-                    }
-                }
-            })
+            time::timeout(
+                Duration::from_secs(5),
+                paths.wait_any(|path| path.is_relay()),
+            )
             .await
-            .anyerr()?;
+            .anyerr()?
+            .context("path stream ended")?;
+            info!("server has a relay path");
 
             let mut stream = conn.open_uni().await.anyerr()?;
             stream.write_all(b"have relay").await.anyerr()?;
@@ -3008,6 +3085,52 @@ mod tests {
 
         assert_eq!(&data, b"Hello, world!");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn removed_relay_stops_being_home_relay() -> Result {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let relay_config = relay_map.get(&relay_url).expect("missing relay");
+        let unreachable_url: RelayUrl = "https://127.0.0.1:1".parse()?;
+
+        for replacement in [None, Some(unreachable_url)] {
+            let ep = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(RelayMap::from_iter([
+                    relay_config.clone()
+                ])))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .bind()
+                .await?;
+            time::timeout(Duration::from_secs(5), ep.online())
+                .await
+                .std_context("endpoint did not come online")?;
+            assert_eq!(ep.addr().relay_urls().next(), Some(&relay_url));
+
+            if let Some(url) = &replacement {
+                let config = Arc::new(RelayConfig::new(url.clone(), None));
+                assert!(ep.insert_relay(url.clone(), config).await.is_none());
+            }
+            assert!(ep.remove_relay(&relay_url).await.is_some());
+
+            let mut addrs = ep.watch_addr().stream();
+            time::timeout(Duration::from_secs(10), async {
+                while let Some(addr) = addrs.next().await {
+                    if addr.relay_urls().next().is_none() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .ok();
+            let home_relays: Vec<_> = ep.addr().relay_urls().cloned().collect();
+            assert!(
+                home_relays.is_empty(),
+                "home relay is {home_relays:?} after removing {relay_url}, replacement {replacement:?}"
+            );
+            ep.close().await;
+        }
         Ok(())
     }
 
@@ -3898,7 +4021,8 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that correct logs are emitted when connecting two endpoints with same secret keys to a relay.
+    /// Tests that correct logs are emitted when connecting two endpoints with same secret
+    /// keys to a relay.
     #[tokio::test]
     #[traced_test]
     async fn same_endpoint_id_relay() -> Result {
@@ -3964,10 +4088,14 @@ mod tests {
         // will be routed to the new endpoint and not to the old endpoint anymore.
         // We don't expose being connected to the home relay on the endpoint currently,
         // so we resort to log assertions.
+        // If you think this all wasn't sad enough already,
+        // https://github.com/tokio-rs/tracing/issues/1372 means we need to look for the
+        // repeated `id` field.
         // TODO(Frando): Replace once we add a proper API for this.
         let expected_log_line = format!(
-            "ep2:endpoint{{id={}}}:relay-actor:active-relay{{url={relay_url}}}:connected: iroh::_events::relay::connected",
-            ep2.id().fmt_short()
+            "ep2:endpoint{{id={} id={}}}:relay-actor:active-relay{{url={relay_url}}}:connected: iroh::_events::relay::connected",
+            ep2.id().fmt_short(),
+            ep2.id().fmt_short(),
         );
         tokio::time::timeout(Duration::from_secs(5), async {
             while !logs_contain(&expected_log_line) {
@@ -4314,6 +4442,47 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), good_ep.online())
             .await
             .std_context("waiting for endpoint to come online")?;
+
+        Ok(())
+    }
+
+    /// Verifies that [`RelayStatus::is_protocol_incompatible`] reports a home relay that
+    /// does not support the endpoint's minimum relay protocol version.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_protocol_incompatible() -> Result {
+        use iroh_relay::server::{RelayConfig as RelayServerConfig, Server, ServerConfig};
+
+        use crate::RelayProtocolVersion;
+
+        // Without relay URLs, the relay only offers protocol versions before v3.
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayServerConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let relay = Server::spawn(config).await?;
+        let relay_url: RelayUrl = format!("http://{}", relay.http_addr().expect("relay"))
+            .parse()
+            .anyerr()?;
+
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayConfig::new(relay_url, None).into()))
+            .min_relay_protocol_version(RelayProtocolVersion::V3)
+            .bind()
+            .await?;
+        let mut stream = ep.home_relay_status().stream();
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(status) = stream.next().await {
+                if let Some(relay) = status.iter().find(|s| s.is_protocol_incompatible()) {
+                    return format!("{:#}", relay.last_error().expect("connection failed"));
+                }
+            }
+            panic!("home relay stream ended");
+        })
+        .await
+        .std_context("waiting for the relay to be reported as incompatible")?;
+        assert!(
+            err.contains("supports none of the offered protocol versions: iroh-relay-v3"),
+            "{err}"
+        );
 
         Ok(())
     }

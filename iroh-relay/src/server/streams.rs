@@ -56,11 +56,11 @@ impl ServerRelayedStream {
         let stream = MaybeTlsStream::Test(stream);
         let stream = RateLimited::unlimited(stream, Arc::new(Metrics::default()));
         Self {
-            inner: WsBytesFramed {
-                io: tokio_websockets::ServerBuilder::new()
+            inner: WsBytesFramed::new(
+                tokio_websockets::ServerBuilder::new()
                     .limits(Self::limits())
                     .serve(stream),
-            },
+            ),
             key_cache: KeyCache::test(),
         }
     }
@@ -79,11 +79,11 @@ impl ServerRelayedStream {
         )?;
         let limited_watcher = stream.limited_watcher();
         let stream = Self {
-            inner: WsBytesFramed {
-                io: tokio_websockets::ServerBuilder::new()
+            inner: WsBytesFramed::new(
+                tokio_websockets::ServerBuilder::new()
                     .limits(Self::limits())
                     .serve(stream),
-            },
+            ),
             key_cache: KeyCache::test(),
         };
         Ok((stream, limited_watcher))
@@ -112,7 +112,9 @@ pub enum SendError {
         /// The size of the packet that was too large
         size: usize,
     },
-    /// Attempted to send an empty packet
+    /// Attempt to send an empty packet
+    ///
+    /// Deprecated: no longer returned. Will be marked `#[deprecated]` in the next minor release.
     #[error("Attempted to send empty packet")]
     EmptyPacket {},
 }
@@ -133,9 +135,6 @@ where
             size <= MAX_PACKET_SIZE,
             SendError::ExceedsMaxPacketSize { size }
         );
-        if let RelayToClientMsg::Datagrams { datagrams, .. } = &item {
-            ensure!(!datagrams.contents.is_empty(), SendError::EmptyPacket);
-        }
 
         Pin::new(&mut self.inner)
             .start_send(item.to_bytes().freeze())
@@ -646,11 +645,11 @@ mod tests {
     use std::sync::Arc;
 
     use n0_error::{Result, StdResultExt};
-    use n0_future::time;
+    use n0_future::{StreamExt, time};
     use n0_tracing_test::traced_test;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::Bucket;
+    use super::{Bucket, ServerRelayedStream};
     use crate::server::{Metrics, streams::RateLimited};
 
     #[tokio::test(start_paused = true)]
@@ -806,6 +805,47 @@ mod tests {
             time::sleep_until(until).await;
         }
 
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unread_pongs_hold_back_further_pings() {
+        let (local, mut remote) = tokio::io::duplex(64);
+        let mut local = ServerRelayedStream::test(local);
+
+        let pings = [0x89, 0x80, 0, 0, 0, 0].repeat(10_000);
+        let timed_out = time::timeout(time::Duration::from_secs(60), async {
+            tokio::select! {
+                _ = local.next() => (),
+                _ = remote.write_all(&pings) => (),
+            }
+        })
+        .await
+        .is_err();
+        assert!(
+            timed_out,
+            "relay read or peer write completed before the timeout"
+        );
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn text_frames_log_one_warning_at_most() -> Result {
+        let (local, mut remote) = tokio::io::duplex(1024);
+        let mut local = ServerRelayedStream::test(local);
+
+        let mut frames = [0x81, 0x80, 0, 0, 0, 0].repeat(10);
+        frames.extend_from_slice(&[0x82, 0x81, 0, 0, 0, 0, 0x09]);
+        remote.write_all(&frames).await?;
+        assert!(matches!(local.next().await, Some(Err(_))));
+
+        logs_assert(|lines| {
+            let warnings = lines.iter().filter(|line| line.contains("WARN")).count();
+            match warnings {
+                0 | 1 => Ok(()),
+                n => Err(format!("{n} warnings for 10 text frames")),
+            }
+        });
         Ok(())
     }
 }

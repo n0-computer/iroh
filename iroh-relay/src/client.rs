@@ -29,7 +29,7 @@ pub use self::conn::{RecvError, SendError};
 use crate::socket::ConfigureSocket;
 use crate::{
     KeyCache,
-    http::{ProtocolVersion, RELAY_PATH},
+    http::{ProtocolVersion, RELAY_RELATIVE_PATH},
     protos::{
         handshake,
         relay::{ClientToRelayMsg, RelayToClientMsg},
@@ -69,6 +69,20 @@ pub enum ConnectError {
         server_version.as_deref().unwrap_or("<empty>")
     )]
     BadVersionHeader { server_version: Option<String> },
+    /// The relay server supports none of the protocol versions the client offered.
+    ///
+    /// The client offers the versions at or above [`ClientBuilder::min_protocol_version`].
+    /// Relay servers reject a client offering none of their versions with HTTP 426 Upgrade
+    /// Required since iroh-relay 1.6.0. Older relays reject it with HTTP 400 instead, which
+    /// surfaces as an unspecific [`ConnectError::Websocket`].
+    ///
+    /// `wasm_browser` builds also surface this error as [`ConnectError::Websocket`],
+    /// because the browser WebSocket API hides the HTTP status.
+    #[error(
+        "Relay server supports none of the offered protocol versions: {}",
+        ProtocolVersion::join(ProtocolVersion::at_least(*min_version))
+    )]
+    NoCommonProtocolVersion { min_version: ProtocolVersion },
     #[error("Authorization token set to a string that is not a valid HTTP header value")]
     InvalidAuthToken,
     #[error(transparent)]
@@ -159,6 +173,8 @@ pub struct ClientBuilder {
     /// Sent as an `Authorization: Bearer` header on native targets and as
     /// a `?token=` query parameter under Wasm. See [`ClientBuilder::auth_token`].
     auth_token: Option<String>,
+    /// Minimum relay protocol version to negotiate.
+    min_protocol_version: ProtocolVersion,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
     /// Cache for public keys of remote endpoints.
@@ -186,6 +202,7 @@ impl ClientBuilder {
             dns_resolver,
             key_cache: KeyCache::new(128),
             auth_token: None,
+            min_protocol_version: ProtocolVersion::OLDEST,
             #[cfg(not(wasm_browser))]
             configure_socket: None,
         }
@@ -266,6 +283,57 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets the minimum relay protocol version allowed during negotiation.
+    ///
+    /// Defaults to [`ProtocolVersion::OLDEST`]. Only versions at or above `version` are
+    /// offered, and connecting fails if the server selects anything older. A relay server
+    /// supporting none of them fails with [`ConnectError::NoCommonProtocolVersion`].
+    ///
+    /// Requiring [`ProtocolVersion::V3`] prevents a malicious relay from replaying this
+    /// client's handshake signature to another relay, but prevents connecting to relays
+    /// that do not support v3 (such as iroh-relay older than 1.6.0).
+    pub fn min_protocol_version(mut self, version: ProtocolVersion) -> Self {
+        self.min_protocol_version = version;
+        self
+    }
+
+    /// Returns the enabled relay protocol versions, newest first.
+    fn protocol_versions(&self) -> impl Iterator<Item = ProtocolVersion> {
+        ProtocolVersion::at_least(self.min_protocol_version)
+    }
+
+    /// Parses and validates the protocol version selected by the server.
+    ///
+    /// Rejects missing, unknown, or downgraded (below `self.min_protocol_version`)
+    /// versions. Checked on the WebSocket upgrade response before the relay handshake
+    /// starts, so the client never signs a challenge under a downgraded version.
+    fn selected_protocol_version(
+        &self,
+        server_version: Option<&str>,
+    ) -> Result<ProtocolVersion, ConnectError> {
+        server_version
+            .and_then(ProtocolVersion::match_from_str)
+            .filter(|version| *version >= self.min_protocol_version)
+            .ok_or_else(|| {
+                e!(ConnectError::BadVersionHeader {
+                    server_version: server_version.map(ToOwned::to_owned)
+                })
+            })
+    }
+
+    /// Returns the canonical relay URL to bind the handshake to, if `version` requires it.
+    fn bound_relay_url(&self, version: ProtocolVersion) -> Result<Option<String>, ConnectError> {
+        if !version.binds_relay_url() {
+            return Ok(None);
+        }
+        let url = self.url.signature_canonical().ok_or_else(|| {
+            e!(ConnectError::InvalidRelayUrl {
+                url: (*self.url).clone()
+            })
+        })?;
+        Ok(Some(url))
+    }
+
     /// Set the capacity of the cache for public keys.
     pub fn key_cache_capacity(mut self, capacity: usize) -> Self {
         self.key_cache = KeyCache::new(capacity);
@@ -278,14 +346,18 @@ impl ClientBuilder {
         use http::header::{AUTHORIZATION, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
         use n0_error::StdResultExt;
         use tls::MaybeTlsStreamBuilder;
+        use tokio_websockets::upgrade;
 
         use crate::{
             http::CLIENT_AUTH_HEADER,
             protos::{handshake::KeyMaterialClientAuth, relay::MAX_FRAME_SIZE},
         };
 
-        let mut dial_url = (*self.url).clone();
-        dial_url.set_path(RELAY_PATH);
+        let mut dial_url = self.url.join(RELAY_RELATIVE_PATH).map_err(|_| {
+            e!(ConnectError::InvalidRelayUrl {
+                url: (*self.url).clone()
+            })
+        })?;
         // The relay URL is exchanged with the http(s) scheme in tickets and similar.
         // We need to use the ws:// or wss:// schemes when connecting with websockets, though.
         dial_url
@@ -329,7 +401,8 @@ impl ClientBuilder {
             })?
             .add_header(
                 SEC_WEBSOCKET_PROTOCOL,
-                ProtocolVersion::all_as_header_value(),
+                HeaderValue::from_str(&ProtocolVersion::join(self.protocol_versions()))
+                    .expect("protocol identifiers are valid header values"),
             )
             .expect("valid header name and value")
             .limits(tokio_websockets::Limits::default().max_payload_len(Some(MAX_FRAME_SIZE)))
@@ -354,7 +427,16 @@ impl ClientBuilder {
                     "impossible: CLIENT_AUTH_HEADER isn't a disallowed header value for websockets",
                 );
         }
-        let (conn, response) = builder.connect_on(stream).await.anyerr()?;
+        let (conn, response) = match builder.connect_on(stream).await {
+            Err(tokio_websockets::Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(
+                status,
+            ))) if hyper::StatusCode::UPGRADE_REQUIRED == status => {
+                return Err(e!(ConnectError::NoCommonProtocolVersion {
+                    min_version: self.min_protocol_version
+                }));
+            }
+            result => result.anyerr()?,
+        };
 
         n0_error::ensure!(
             response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS,
@@ -367,19 +449,14 @@ impl ClientBuilder {
             .headers()
             .get(SEC_WEBSOCKET_PROTOCOL)
             .and_then(|s| s.to_str().ok());
-        let protocol_version = protocol_version_str
-            .and_then(ProtocolVersion::match_from_str)
-            .ok_or_else(|| {
-                e!(ConnectError::BadVersionHeader {
-                    server_version: protocol_version_str.map(ToOwned::to_owned)
-                })
-            })?;
+        let protocol_version = self.selected_protocol_version(protocol_version_str)?;
 
         let conn = Conn::new(
             conn,
             self.key_cache.clone(),
             &self.secret_key,
             protocol_version,
+            self.bound_relay_url(protocol_version)?.as_deref(),
         )
         .await?;
 
@@ -409,8 +486,11 @@ impl ClientBuilder {
     pub async fn connect(&self) -> Result<Client, ConnectError> {
         use crate::http::AUTH_TOKEN_URL_QUERY_PARAM;
 
-        let mut dial_url = (*self.url).clone();
-        dial_url.set_path(RELAY_PATH);
+        let mut dial_url = self.url.join(RELAY_RELATIVE_PATH).map_err(|_| {
+            e!(ConnectError::InvalidRelayUrl {
+                url: (*self.url).clone()
+            })
+        })?;
         // The relay URL is exchanged with the http(s) scheme in tickets and similar.
         // We need to use the ws:// or wss:// schemes when connecting with websockets, though.
         dial_url
@@ -435,23 +515,23 @@ impl ClientBuilder {
 
         let (ws_meta, ws_stream) = ws_stream_wasm::WsMeta::connect(
             dial_url.as_str(),
-            Some(ProtocolVersion::all().collect()),
+            Some(
+                self.protocol_versions()
+                    .map(|version| version.to_str())
+                    .collect(),
+            ),
         )
         .await
         .anyerr()?;
 
-        let protocol_version =
-            ProtocolVersion::match_from_str(&ws_meta.protocol()).ok_or_else(|| {
-                e!(ConnectError::BadVersionHeader {
-                    server_version: Some(ws_meta.protocol())
-                })
-            })?;
+        let protocol_version = self.selected_protocol_version(Some(&ws_meta.protocol()))?;
 
         let conn = Conn::new(
             ws_stream,
             self.key_cache.clone(),
             &self.secret_key,
             protocol_version,
+            self.bound_relay_url(protocol_version)?.as_deref(),
         )
         .await?;
 
@@ -576,5 +656,191 @@ impl Stream for ClientStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
         Pin::new(&mut self.stream).poll_next(cx)
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use std::{net::Ipv4Addr, time::Duration};
+
+    use n0_future::{SinkExt, StreamExt};
+    use rand::{RngExt, SeedableRng};
+
+    use super::*;
+    use crate::{
+        protos::relay::{Datagrams, MAX_PACKET_SIZE},
+        server::{RelayConfig, Server, ServerConfig},
+        tls::{CaTlsConfig, default_provider},
+    };
+
+    #[tokio::test]
+    async fn oversized_payload_does_not_disconnect_recipient() {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0);
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.key_cache_capacity = Some(1024);
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await
+        .unwrap();
+        let url: RelayUrl = format!("http://{}", server.http_addr().unwrap())
+            .parse()
+            .unwrap();
+        let tls = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let secret = SecretKey::from_bytes(&rng.random());
+            let key = secret.public();
+            let c = ClientBuilder::new(url.clone(), secret, DnsResolver::new())
+                .tls_client_config(tls.clone())
+                .connect()
+                .await
+                .unwrap();
+            clients.push((c, key));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (mut c, _) = clients.pop().unwrap();
+        let (mut b, b_key) = clients.pop().unwrap();
+        let (mut a, _) = clients.pop().unwrap();
+
+        // Frame type (1), endpoint id (32), and ECN (1) take up 34 bytes of the frame, so a
+        // payload of MAX_PACKET_SIZE - 33 is one byte over. Written raw to bypass the client check.
+        let msg = ClientToRelayMsg::Datagrams {
+            dst_endpoint_id: b_key,
+            datagrams: Datagrams::from(vec![0u8; MAX_PACKET_SIZE - 33]),
+        };
+        a.conn.conn.send(msg.to_bytes().freeze()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(3), a.next()).await;
+        assert!(
+            matches!(got, Ok(None | Some(Err(_)))),
+            "A should be disconnected, got {got:?}"
+        );
+
+        let got = tokio::time::timeout(Duration::from_millis(500), b.next()).await;
+        assert!(got.is_err(), "B should see nothing, got {got:?}");
+
+        // B should still receive traffic from other clients.
+        c.send(ClientToRelayMsg::Datagrams {
+            dst_endpoint_id: b_key,
+            datagrams: Datagrams::from(b"still here"),
+        })
+        .await
+        .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(3), b.next()).await;
+        assert!(
+            matches!(got, Ok(Some(Ok(RelayToClientMsg::Datagrams { .. })))),
+            "got {got:?}"
+        );
+    }
+
+    /// Verifies protocol negotiation against a real relay server (v3 requires relay URLs).
+    #[tokio::test]
+    async fn protocol_negotiation() -> n0_error::Result {
+        use std::net::Ipv4Addr;
+
+        use ProtocolVersion::{V1, V2, V3};
+
+        use crate::{
+            server::{RelayConfig, RelayUrls, Server, ServerConfig},
+            tls::{CaTlsConfig, default_provider},
+        };
+
+        let spawn = |server_min, relay_urls| {
+            let mut relay = if relay_urls {
+                let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let mut relay = RelayConfig::from_http_listener(listener).unwrap();
+                let url = format!("http://{}", relay.http_bind_addr);
+                relay.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
+                relay
+            } else {
+                RelayConfig::new((Ipv4Addr::LOCALHOST, 0))
+            };
+            relay.min_protocol_version = server_min;
+            Server::spawn(ServerConfig {
+                relay: Some(relay),
+                quic: None,
+                metrics_addr: None,
+            })
+        };
+        // (client minimum, server minimum, server has relay URLs, negotiated version)
+        for (client_min, server_min, relay_urls, expected) in [
+            (V1, V1, false, Some(V2)),
+            (V1, V1, true, Some(V3)),
+            (V1, V2, false, Some(V2)),
+            (V1, V3, true, Some(V3)),
+            (V3, V1, true, Some(V3)),
+            (V3, V1, false, None),
+        ] {
+            let case = format!("client {client_min}, server {server_min}, relay URLs {relay_urls}");
+            let server = spawn(server_min, relay_urls).await?;
+            let url =
+                format!("http://{}", server.http_addr().expect("relay")).parse::<RelayUrl>()?;
+            let result =
+                ClientBuilder::new(url, SecretKey::from_bytes(&[7; 32]), DnsResolver::new())
+                    .tls_client_config(CaTlsConfig::default().client_config(default_provider())?)
+                    .min_protocol_version(client_min)
+                    .connect()
+                    .await;
+            match expected {
+                Some(version) => assert_eq!(result?.conn.protocol_version, version, "{case}"),
+                None => assert!(
+                    matches!(
+                        result,
+                        Err(ConnectError::NoCommonProtocolVersion { min_version, .. })
+                            if min_version == client_min
+                    ),
+                    "{case}"
+                ),
+            }
+            server.shutdown().await?;
+        }
+        // A server can't require v3 without relay URLs.
+        assert!(spawn(V3, false).await.is_err());
+        Ok(())
+    }
+
+    /// A malicious relay that selects a version below the client's minimum is rejected
+    /// before the client signs the challenge.
+    #[tokio::test]
+    async fn rejects_downgrade_before_signing() -> n0_error::Result {
+        use http::header::SEC_WEBSOCKET_PROTOCOL;
+
+        use crate::{
+            protos::streams::WsBytesFramed,
+            tls::{CaTlsConfig, default_provider},
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?).parse::<RelayUrl>()?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_, io) = tokio_websockets::ServerBuilder::new()
+                .add_header(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    ProtocolVersion::V2.to_header_value(),
+                )
+                .unwrap()
+                .accept(streams::MaybeTlsStream::Raw(stream))
+                .await
+                .unwrap();
+            // Sends a challenge, then fails because the client hangs up without signing it.
+            let mut io = WsBytesFramed::new(io);
+            handshake::serverside_inner(&mut io, None, None).await
+        });
+        let result = ClientBuilder::new(url, SecretKey::from_bytes(&[7; 32]), DnsResolver::new())
+            .tls_client_config(CaTlsConfig::default().client_config(default_provider())?)
+            .min_protocol_version(ProtocolVersion::V3)
+            .connect()
+            .await;
+        assert!(matches!(
+            result.unwrap_err(),
+            ConnectError::BadVersionHeader { .. }
+        ));
+        assert!(server.await.unwrap().is_err());
+        Ok(())
     }
 }

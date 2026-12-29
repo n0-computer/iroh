@@ -15,7 +15,7 @@ use axum::{
     extract::{ConnectInfo, FromRequest, FromRequestParts, Query},
     http::Request,
 };
-use bytes::Bytes;
+use bytes::BytesMut;
 use hickory_server::{
     net::xfer::Protocol,
     proto::{
@@ -147,9 +147,10 @@ where
 
             let req = Request::from_parts(parts, body);
 
-            let body = Bytes::from_request(req, state)
+            // `Bytes` would hold every chunk, and each chunk holds an 8 KiB hyper read buffer.
+            let body = BytesMut::from_request(req, state)
                 .await
-                .map_err(|_| AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR))?;
+                .map_err(|err| AppError::new(err.status(), Some(err.body_text())))?;
 
             let request = decode_request(&body, src_addr)?;
 
@@ -249,5 +250,68 @@ fn decode_request(bytes: &[u8], src_addr: SocketAddr) -> Result<DNSRequest, AppE
             StatusCode::BAD_REQUEST,
             Some(format!("Invalid DNS message: {err}")),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        convert::Infallible,
+        net::Ipv4Addr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use bytes::Bytes;
+
+    use super::*;
+
+    struct ReadBuffer {
+        data: [u8; 8192],
+        live: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for ReadBuffer {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for ReadBuffer {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_query_body_releases_read_buffers() {
+        // One TXT question for `example.`, no records.
+        const QUERY: &[u8] =
+            b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x00\x00\x10\x00\x01";
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let chunks = QUERY.iter().map(move |&byte| {
+            let held = live.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                held, 0,
+                "read buffers of earlier body chunks are still held"
+            );
+            let mut data = [0; 8192];
+            data[0] = byte;
+            let buffer = ReadBuffer {
+                data,
+                live: live.clone(),
+            };
+            Ok::<_, Infallible>(Bytes::from_owner(buffer).slice(..1))
+        });
+        let mut req = Request::new(Body::from_stream(tokio_stream::iter(chunks)));
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 53))));
+
+        DnsRequestBody::from_request(req, &())
+            .await
+            .expect("valid query");
     }
 }

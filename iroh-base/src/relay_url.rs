@@ -9,7 +9,9 @@ use url::Url;
 /// It is cheaply clonable, as the underlying type is wrapped into an `Arc`.  The main type
 /// under the hood though is [`Url`].
 ///
-/// To create a [`RelayUrl`] use the `From<Url>` implementation.
+/// To create a [`RelayUrl`] use the `From<Url>` implementation.  It adds a trailing `/` to
+/// a path that lacks one, so the relay's own paths are joined under it: `https://example.com/prefix`
+/// becomes `https://example.com/prefix/`.  Deserialising goes through it too.
 ///
 /// It is encouraged to use a fully-qualified DNS domain name in the URL.  Meaning a DNS
 /// name which ends in a `.`, e.g, in `relay.example.com.`.  Otherwise the DNS resolution of
@@ -18,11 +20,54 @@ use url::Url;
 #[derive(
     Clone, derive_more::Display, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[serde(from = "Url")]
 pub struct RelayUrl(Arc<Url>);
 
 impl From<Url> for RelayUrl {
-    fn from(url: Url) -> Self {
+    fn from(mut url: Url) -> Self {
+        if !url.cannot_be_a_base() && !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+            tracing::info!(%url, "Added a trailing slash to the relay URL's path");
+        }
         Self(Arc::new(url))
+    }
+}
+
+impl RelayUrl {
+    /// Returns the canonical form of this URL used in relay handshake signatures.
+    ///
+    /// Equivalent spellings map to the same string: `ws`/`wss` become `http`/`https`, default
+    /// ports, userinfo, query, and fragment are dropped, a single trailing dot is stripped
+    /// from domains, and the path ends with `/`. Returns `None` for unsupported schemes or
+    /// missing/invalid hosts.
+    ///
+    /// Use this only for signing and comparing relay URLs, not for dialing: stripping a
+    /// trailing dot changes DNS resolution.
+    pub fn signature_canonical(&self) -> Option<String> {
+        let (scheme, default_port) = match self.scheme() {
+            "http" | "ws" => ("http", 80),
+            "https" | "wss" => ("https", 443),
+            _ => return None,
+        };
+        let host = match self.host()? {
+            url::Host::Domain(domain) => {
+                let domain = domain.strip_suffix('.').unwrap_or(domain);
+                if domain.is_empty() || domain.ends_with('.') {
+                    return None;
+                }
+                domain.to_owned()
+            }
+            url::Host::Ipv4(addr) => addr.to_string(),
+            url::Host::Ipv6(addr) => format!("[{addr}]"),
+        };
+        let port = match self.port_or_known_default() {
+            Some(port) if port != default_port => format!(":{port}"),
+            _ => String::new(),
+        };
+        let path = self.path();
+        let slash = if path.ends_with('/') { "" } else { "/" };
+        Some(format!("{scheme}://{host}{port}{path}{slash}"))
     }
 }
 
@@ -112,5 +157,68 @@ mod tests {
 
         let url3 = RelayUrl::from(Url::parse("https://example.com/").unwrap());
         assert_eq!(url3.domain(), Some("example.com"));
+    }
+
+    #[test]
+    fn test_relay_url_path_trailing_slash() {
+        let url = RelayUrl::from(Url::parse("https://example.com/prefix").unwrap());
+        assert_eq!(url.as_str(), "https://example.com/prefix/");
+
+        let url: RelayUrl = "https://example.com/a/b?x=1".parse().unwrap();
+        assert_eq!(url.as_str(), "https://example.com/a/b/?x=1");
+
+        let url = RelayUrl::from(Url::parse("https://example.com/prefix/").unwrap());
+        assert_eq!(url.as_str(), "https://example.com/prefix/");
+
+        let url = RelayUrl::from(Url::parse("https://example.com").unwrap());
+        assert_eq!(url.as_str(), "https://example.com/");
+    }
+
+    #[test]
+    fn test_relay_url_deserialize_trailing_slash() {
+        let url: RelayUrl = serde_json::from_str(r#""https://example.com/prefix""#).unwrap();
+        assert_eq!(url.as_str(), "https://example.com/prefix/");
+
+        let url = RelayUrl::from(Url::parse("https://example.com/prefix/").unwrap());
+        let bytes = postcard::to_stdvec(&url).unwrap();
+        let back: RelayUrl = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, url);
+    }
+
+    #[test]
+    fn test_relay_url_signature_canonical() {
+        for (input, expected) in [
+            ("https://relay.example.com", "https://relay.example.com/"),
+            (
+                "wss://Relay.Example.COM.:443/",
+                "https://relay.example.com/",
+            ),
+            ("ws://relay.example.com:80", "http://relay.example.com/"),
+            (
+                "https://user:pw@relay.example.com/a?q=1#f",
+                "https://relay.example.com/a/",
+            ),
+            (
+                "https://relay.example.com:8443/a/",
+                "https://relay.example.com:8443/a/",
+            ),
+            ("https://Bücher.example/", "https://xn--bcher-kva.example/"),
+            ("http://[0:0::1]:3340/", "http://[::1]:3340/"),
+        ] {
+            let url: RelayUrl = input.parse().unwrap();
+            assert_eq!(
+                url.signature_canonical().as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+        for invalid in [
+            "https://./",
+            "https://relay.example.com../",
+            "foo://relay.example.com/",
+        ] {
+            let url: RelayUrl = invalid.parse().unwrap();
+            assert_eq!(url.signature_canonical(), None, "{invalid}");
+        }
     }
 }

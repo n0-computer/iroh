@@ -8,19 +8,24 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     handler::Handler,
     http::Method,
     middleware::{self, Next},
     response::IntoResponse,
     routing::get,
 };
+use hyper_util::{
+    rt::{TokioExecutor, TokioTimer},
+    server::conn::auto,
+};
 use n0_error::{Result, StdResultExt, anyerr, bail_any};
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::{net::TcpSocket, task::JoinSet};
 use tower_http::{
     cors::{self, CorsLayer},
+    timeout::RequestBodyDeadlineLayer,
     trace::TraceLayer,
 };
 use tracing::{Level, info, span, warn};
@@ -52,6 +57,43 @@ fn set_keepalive(listener: &std::net::TcpListener) -> std::io::Result<()> {
     SockRef::from(listener).set_tcp_keepalive(&keepalive)
 }
 
+/// Listen backlog when none is configured.
+/// Tokio and std default to 128, which
+/// overflows under bursts of slow handshakes.
+const DEFAULT_LISTEN_BACKLOG: u32 = 1024;
+
+/// Bind a TCP listener on `addr` with a listen queue of `backlog`.
+fn bind_listener(addr: SocketAddr, backlog: u32) -> std::io::Result<std::net::TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(backlog)?.into_std()
+}
+
+/// How long a connection may take to send the headers of its next request.
+///
+/// This also closes keep-alive connections that stay idle after a request.
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a client may take to send a request body.
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Enable hyper's HTTP/1 header read timeout.
+///
+/// hyper ignores its default timeout unless a timer is set and
+/// idle connections then stay open forever.
+fn set_header_read_timeout(builder: &mut auto::Builder<TokioExecutor>) {
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
+}
+
 /// Configuration for the HTTP listener.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[non_exhaustive]
@@ -60,6 +102,8 @@ pub struct HttpConfig {
     pub port: u16,
     /// Address to bind the HTTP listener to (defaults to `::`, i.e. IPv6 wildcard which also covers IPv4).
     pub bind_addr: Option<IpAddr>,
+    /// Listen queue length (defaults to 1024, capped by `net.core.somaxconn` on Linux).
+    pub listen_backlog: Option<u32>,
 }
 
 /// Configuration for the HTTPS listener.
@@ -72,6 +116,8 @@ pub struct HttpsConfig {
     pub port: u16,
     /// Address to bind the HTTPS listener to (defaults to `::`, i.e. IPv6 wildcard which also covers IPv4).
     pub bind_addr: Option<IpAddr>,
+    /// Listen queue length (defaults to 1024, capped by `net.core.somaxconn` on Linux).
+    pub listen_backlog: Option<u32>,
     /// Domains for which TLS certificates are issued or loaded.
     pub domains: Vec<String>,
     /// Strategy used to obtain TLS certificates.
@@ -120,15 +166,13 @@ impl HttpServer {
                 config.port,
             );
             let app = app.clone();
-            let listener = TcpListener::bind(bind_addr)
-                .await
-                .anyerr()?
-                .into_std()
-                .anyerr()?;
+            let backlog = config.listen_backlog.unwrap_or(DEFAULT_LISTEN_BACKLOG);
+            let listener = bind_listener(bind_addr, backlog).anyerr()?;
             let bound_addr = listener.local_addr().anyerr()?;
             set_keepalive(&listener).anyerr()?;
-            let fut = axum_server::from_tcp(listener)?
-                .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+            let mut server = axum_server::from_tcp(listener)?;
+            set_header_read_timeout(server.http_builder());
+            let fut = server.serve(app.into_make_service_with_connect_info::<SocketAddr>());
             info!("HTTP server listening on {bind_addr}");
             tasks.spawn(fut);
             Some(bound_addr)
@@ -161,16 +205,13 @@ impl HttpServer {
                     )
                     .await?
             };
-            let listener = TcpListener::bind(bind_addr)
-                .await
-                .anyerr()?
-                .into_std()
-                .anyerr()?;
+            let backlog = config.listen_backlog.unwrap_or(DEFAULT_LISTEN_BACKLOG);
+            let listener = bind_listener(bind_addr, backlog).anyerr()?;
             let bound_addr = listener.local_addr().anyerr()?;
             set_keepalive(&listener).anyerr()?;
-            let fut = axum_server::from_tcp(listener)?
-                .acceptor(acceptor)
-                .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+            let mut server = axum_server::from_tcp(listener)?.acceptor(acceptor);
+            set_header_read_timeout(server.http_builder());
+            let fut = server.serve(app.into_make_service_with_connect_info::<SocketAddr>());
             info!("HTTPS server listening on {bind_addr}");
             tasks.spawn(fut);
             Some(bound_addr)
@@ -273,14 +314,20 @@ pub(crate) fn create_app(state: AppState, rate_limit_config: &RateLimitConfig) -
     //
     // only the pkarr::put route gets a rate limit
     let router = Router::new()
-        .route("/dns-query", get(doh::get).post(doh::post))
+        .route(
+            "/dns-query",
+            get(doh::get)
+                .post(doh::post)
+                .layer(DefaultBodyLimit::max(doh::MAX_BODY_SIZE)),
+        )
         .route(
             "/pkarr/{key}",
             if let Some(rate_limit) = rate_limit {
                 get(pkarr::get).put(pkarr::put.layer(rate_limit))
             } else {
                 get(pkarr::get).put(pkarr::put)
-            },
+            }
+            .layer(DefaultBodyLimit::max(pkarr::MAX_BODY_SIZE)),
         )
         // Deprecated: use /healthz instead
         .route("/healthcheck", get(|| async { "OK" }))
@@ -290,6 +337,7 @@ pub(crate) fn create_app(state: AppState, rate_limit_config: &RateLimitConfig) -
 
     // configure app
     router
+        .layer(RequestBodyDeadlineLayer::new(REQUEST_BODY_TIMEOUT))
         .layer(cors)
         .layer(trace)
         .route_layer(middleware::from_fn_with_state(state, metrics_middleware))
@@ -327,19 +375,218 @@ async fn metrics_middleware(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::{
+        convert::Infallible,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
+    use axum::{
+        body::Body,
+        extract::{ConnectInfo, Request},
+    };
+    use bytes::Bytes;
+    use http::StatusCode;
     use iroh::{
         RelayUrl, SecretKey,
         address_lookup::{EndpointInfo, PkarrRelayClient},
         dns::{DNS_TIMEOUT, DnsResolver, NameserverConfig},
         tls::{CaTlsConfig, default_provider},
     };
+    use iroh_dns::pkarr::SignedPacket;
     use n0_error::StdResultExt;
     use n0_tracing_test::traced_test;
     use rand::{RngExt, SeedableRng};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+    use tower::ServiceExt;
 
-    use crate::{http::HttpsConfig, server::Server};
+    use super::RateLimitConfig;
+    use crate::{
+        config::Config,
+        dns::DnsHandler,
+        http::HttpsConfig,
+        metrics::Metrics,
+        server::Server,
+        state::AppState,
+        store::{Options, ZoneStore},
+    };
+
+    struct ReadBuffer {
+        data: [u8; 8192],
+        live: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for ReadBuffer {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for ReadBuffer {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Linux completes at most `backlog + 1` handshakes that are not yet accepted,
+    /// then drops further SYNs, so a sequential connect beyond that times out.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_listen_backlog() -> n0_error::Result {
+        const BACKLOG: u32 = 4;
+        const MAX_CLIENTS: u32 = 64;
+
+        let listener = super::bind_listener((Ipv4Addr::LOCALHOST, 0).into(), BACKLOG).anyerr()?;
+        let addr = listener.local_addr().anyerr()?;
+
+        let mut streams = Vec::new();
+        while streams.len() < MAX_CLIENTS as usize {
+            let connect = tokio::net::TcpStream::connect(addr);
+            match tokio::time::timeout(std::time::Duration::from_millis(250), connect).await {
+                Ok(stream) => streams.push(stream.anyerr()?),
+                Err(_elapsed) => break,
+            }
+        }
+        assert!(
+            (BACKLOG..=BACKLOG + 1).contains(&(streams.len() as u32)),
+            "accept queue held {} connections for backlog {BACKLOG}",
+            streams.len()
+        );
+        Ok(())
+    }
+
+    /// Real time the server gets to close a connection once its clock has been advanced.
+    const CLOSE_DEADLINE: Duration = Duration::from_secs(2);
+
+    async fn assert_closed_after(stream: &mut TcpStream, timeout: Duration) -> n0_error::Result {
+        assert_open(stream).await;
+
+        advance(timeout - Duration::from_secs(1)).await;
+        assert_open(stream).await;
+
+        advance(Duration::from_secs(2)).await;
+        let mut buf = [0; 1];
+        let read = tokio::time::timeout(CLOSE_DEADLINE, stream.read(&mut buf))
+            .await
+            .std_context("server did not close the connection")?;
+        match read {
+            Ok(0) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            other => panic!("expected the server to close the connection: {other:?}"),
+        }
+    }
+
+    async fn assert_open(stream: &mut TcpStream) {
+        let mut buf = [0; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stream.read(&mut buf))
+                .await
+                .is_err(),
+            "connection closed before its timeout"
+        );
+    }
+
+    async fn advance(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    }
+
+    async fn send_unfinished_request(
+        addr: SocketAddr,
+        request_line: &str,
+        content_length: usize,
+        sent: usize,
+    ) -> n0_error::Result<TcpStream> {
+        let mut stream = TcpStream::connect(addr).await.anyerr()?;
+        let head = format!(
+            "{request_line} HTTP/1.1\r\nhost: localhost\r\ncontent-length: {content_length}\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.anyerr()?;
+        stream.write_all(&vec![0; sent]).await.anyerr()?;
+        Ok(stream)
+    }
+
+    async fn assert_request_ends(stream: &mut TcpStream) -> n0_error::Result {
+        let mut status = [0; 12];
+        let read = tokio::time::timeout(CLOSE_DEADLINE, stream.read(&mut status))
+            .await
+            .std_context("server still holds the unfinished request")?;
+        match read {
+            Ok(len) => {
+                let status = String::from_utf8_lossy(&status[..len]);
+                assert!(
+                    len == 0 || status.starts_with("HTTP/1.1 4"),
+                    "unexpected response {status:?}"
+                );
+            }
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn server_rejects_unfinished_request_body() -> n0_error::Result {
+        let dir = tempfile::tempdir()?;
+        let server = Server::spawn_for_tests(dir.path()).await?;
+        let addr = server.http_addr().expect("http is bound");
+        let pkarr_put = format!("PUT /pkarr/{}", SecretKey::generate().public().to_z32());
+
+        for (request_line, max_body) in [
+            (pkarr_put.as_str(), SignedPacket::MAX_BYTES),
+            ("POST /dns-query", usize::from(u16::MAX)),
+        ] {
+            let mut oversized =
+                send_unfinished_request(addr, request_line, 1 << 21, max_body + 1).await?;
+            assert_request_ends(&mut oversized).await?;
+
+            let mut stalled = send_unfinished_request(addr, request_line, 1000, 999).await?;
+            assert_open(&mut stalled).await;
+            advance(super::REQUEST_BODY_TIMEOUT).await;
+            assert_request_ends(&mut stalled).await?;
+        }
+
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_idle_connection_closed() -> n0_error::Result {
+        let dir = tempfile::tempdir()?;
+        let server = Server::spawn_for_tests(dir.path()).await?;
+        let addr = server.http_addr().expect("http is bound");
+
+        let mut stream = TcpStream::connect(addr).await.anyerr()?;
+        stream
+            .write_all(b"GET /healthcheck HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .anyerr()?;
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\nOK") {
+            let mut chunk = [0; 1024];
+            let n = tokio::time::timeout(CLOSE_DEADLINE, stream.read(&mut chunk))
+                .await
+                .std_context("no response from server")?
+                .anyerr()?;
+            assert!(n > 0, "connection closed before the response");
+            response.extend_from_slice(&chunk[..n]);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        assert_closed_after(&mut stream, super::HTTP1_HEADER_READ_TIMEOUT).await?;
+
+        server.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[traced_test]
@@ -349,6 +596,7 @@ mod tests {
         let https_config = HttpsConfig {
             port: 0,
             bind_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            listen_backlog: None,
             domains: vec!["localhost".to_string()],
             cert_mode: crate::http::CertMode::SelfSigned,
             letsencrypt_contact: None,
@@ -450,6 +698,108 @@ mod tests {
         Ok(())
     }
 
+    /// Runs a TLS handshake with a test DNS server's self-signed HTTPS listener, using a client
+    /// with `provider`, and returns the negotiated key exchange group.
+    async fn https_key_exchange_group(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> n0_error::Result<rustls::NamedGroup> {
+        let dir = tempfile::tempdir()?;
+        let https_config = HttpsConfig {
+            port: 0,
+            bind_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            listen_backlog: None,
+            domains: vec!["localhost".to_string()],
+            cert_mode: crate::http::CertMode::SelfSigned,
+            letsencrypt_contact: None,
+            letsencrypt_prod: None,
+        };
+        let server =
+            Server::spawn_for_tests_with_options(dir.path(), None, None, Some(https_config))
+                .await?;
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(
+            self::tls::insecure_tls_config_with_provider(provider),
+        ));
+        let stream = TcpStream::connect(server.https_addr().expect("https is bound")).await?;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").anyerr()?;
+        let stream = connector.connect(server_name, stream).await?;
+        let group = stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+
+        server.shutdown().await?;
+        Ok(group.expect("a key exchange group was negotiated"))
+    }
+
+    /// A client with the server's own crypto provider negotiates the post-quantum hybrid key
+    /// exchange.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_https_key_exchange_post_quantum_hybrid() -> n0_error::Result {
+        let provider = Arc::unwrap_or_clone(super::tls::crypto_provider());
+        assert_eq!(
+            https_key_exchange_group(provider).await?,
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        Ok(())
+    }
+
+    /// A client that only offers X25519 can still connect.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_https_key_exchange_classical_client() -> n0_error::Result {
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+            ..rustls::crypto::ring::default_provider()
+        };
+        assert_eq!(
+            https_key_exchange_group(provider).await?,
+            rustls::NamedGroup::X25519
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pkarr_put_body_releases_read_buffers() -> n0_error::Result {
+        let metrics = Arc::new(Metrics::default());
+        let store = ZoneStore::in_memory(Options::default(), metrics.clone())?;
+        let dns_handler = DnsHandler::new(store.clone(), &Config::default().dns, metrics.clone())?;
+        let state = AppState {
+            store,
+            dns_handler,
+            metrics,
+        };
+        let app = super::create_app(state, &RateLimitConfig::Disabled);
+        let live = Arc::new(AtomicUsize::new(0));
+        let chunks = (0..1000).map(move |_| {
+            let held = live.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                held, 0,
+                "read buffers of earlier body chunks are still held"
+            );
+            let buffer = ReadBuffer {
+                data: [0; 8192],
+                live: live.clone(),
+            };
+            Ok::<_, Infallible>(Bytes::from_owner(buffer).slice(..1))
+        });
+        let key = SecretKey::generate().public().to_z32();
+        let mut request = Request::put(format!("/pkarr/{key}"))
+            .body(Body::from_stream(tokio_stream::iter(chunks)))
+            .anyerr()?;
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 1234))));
+
+        let response = app.oneshot(request).await.anyerr()?;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
     mod tls {
         use std::sync::Arc;
 
@@ -521,13 +871,16 @@ mod tests {
         }
 
         pub(super) fn insecure_tls_config() -> ClientConfig {
-            let mut cfg = ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
+            insecure_tls_config_with_provider(default_provider())
+        }
+
+        /// Like [`insecure_tls_config`], but negotiates with `provider`'s algorithms.
+        pub(super) fn insecure_tls_config_with_provider(provider: CryptoProvider) -> ClientConfig {
+            let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth();
             cfg.dangerous()
                 .set_certificate_verifier(Arc::new(NoCertificateVerification::default()));
             cfg

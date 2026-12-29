@@ -17,7 +17,7 @@ use n0_error::{Result, StackResultExt, StdResultExt, bail_any};
 use tracing::{debug, trace};
 
 use crate::{
-    store::ZoneStore,
+    store::{ZoneLookup, ZoneStore},
     util::{PublicKeyBytes, record_set_append_origin},
 };
 
@@ -76,7 +76,7 @@ impl NodeZoneHandler {
             .await
             .map_err(err_refused)?
         {
-            Some(pkarr_set) => {
+            ZoneLookup::Found(pkarr_set) => {
                 debug!(%origin, %pubkey, %name, "found {} records in pkarr zone", pkarr_set.records_without_rrsigs().count());
                 let new_origin =
                     Name::parse(&pubkey.to_z32(), Some(&origin)).map_err(err_refused)?;
@@ -86,7 +86,8 @@ impl NodeZoneHandler {
                 let answers = AuthLookup::answers(records, None);
                 Ok(answers)
             }
-            None => Err(err_nx_domain("not found")),
+            ZoneLookup::NoData => Err(LookupError::NameExists),
+            ZoneLookup::NxDomain => Err(err_nx_domain("not found")),
         }
     }
 }
@@ -113,26 +114,19 @@ impl ZoneHandler for NodeZoneHandler {
         lookup_options: LookupOptions,
     ) -> LookupControlFlow<AuthLookup> {
         debug!(name=%name, "lookup in node authority");
-        match record_type {
-            RecordType::SOA | RecordType::NS => {
+        match parse_name_as_pkarr_with_origin(name, &self.origins) {
+            Ok((name, pubkey, origin)) => {
+                let res = self
+                    .resolve_pkarr(name, pubkey, origin, record_type, lookup_options)
+                    .await;
+                LookupControlFlow::Continue(res)
+            }
+            Err(err) => {
+                debug!(%name, failed_with=%err, "not a pkarr name, resolve in static authority");
                 self.static_zone_handler
                     .lookup(name, record_type, request_info, lookup_options)
                     .await
             }
-            _ => match parse_name_as_pkarr_with_origin(name, &self.origins) {
-                Ok((name, pubkey, origin)) => {
-                    let res = self
-                        .resolve_pkarr(name, pubkey, origin, record_type, lookup_options)
-                        .await;
-                    LookupControlFlow::Continue(res)
-                }
-                Err(err) => {
-                    debug!(%name, failed_with=%err, "not a pkarr name, resolve in static authority");
-                    self.static_zone_handler
-                        .lookup(name, record_type, request_info, lookup_options)
-                        .await
-                }
-            },
         }
     }
 
@@ -181,6 +175,10 @@ impl ZoneHandler for NodeZoneHandler {
         _lookup_options: LookupOptions,
     ) -> LookupControlFlow<AuthLookup> {
         LookupControlFlow::Skip
+    }
+
+    fn metrics_label(&self) -> &'static str {
+        ""
     }
 }
 

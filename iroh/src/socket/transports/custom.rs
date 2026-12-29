@@ -95,6 +95,9 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
     /// This will only be called from iroh with addresses for which [CustomSender::is_valid_send_addr] returns true.
     ///
     /// You should handle invalid addresses by returning an error.
+    ///
+    /// iroh may drop a transmit for which this returns [`Poll::Pending`] and not poll it again,
+    /// so a pending send must only register for a wakeup and must not reserve capacity.
     fn poll_send(
         &self,
         cx: &mut std::task::Context,

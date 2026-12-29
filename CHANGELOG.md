@@ -2,6 +2,214 @@
 
 All notable changes to iroh will be documented in this file.
 
+<!-- git-cliff: end of header -->
+## [1.7.0](https://github.com/n0-computer/iroh/compare/v1.6.0..1.7.0) - 2026-12-10
+
+### ⛰️  Features
+
+- *(iroh)* Enable post-quantum key exchange by default and add `tls-ring-ml-kem` feature. ([#4757](https://github.com/n0-computer/iroh/issues/4757)) - ([1d47e28](https://github.com/n0-computer/iroh/commit/1d47e2839b2bf5807067a71e6351b286e0fad3ef))
+- *(iroh-dns-server)* Prefer X25519MLKEM768 ([#4765](https://github.com/n0-computer/iroh/issues/4765)) - ([576bff1](https://github.com/n0-computer/iroh/commit/576bff115f6f3622c33499187c07b035b82a238d))
+- *(iroh-relay)* Don't warn for every packet dropped on a full send queue ([#4767](https://github.com/n0-computer/iroh/issues/4767)) - ([803dbc0](https://github.com/n0-computer/iroh/commit/803dbc044d9e03054bc552b784d15f64bcabc534))
+- *(iroh-relay)* Prefer the X25519MLKEM768 key exchange, prefer aws-lc-rs over ring when both are enabled ([#4760](https://github.com/n0-computer/iroh/issues/4760)) - ([004cee3](https://github.com/n0-computer/iroh/commit/004cee3d13217fe21a6fb002e193b5a5a711a555))
+
+### 🐛 Bug Fixes
+
+- *(iroh)* Make `Connection::handshake_completed()` fail if a 0-RTT handshake never completed ([#4742](https://github.com/n0-computer/iroh/issues/4742)) - ([3fbbfcf](https://github.com/n0-computer/iroh/commit/3fbbfcfad3c68cd58c933ade6624b0225aa9b58c))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update to noq 1.7.0 ([#4764](https://github.com/n0-computer/iroh/issues/4764)) - ([b7e015e](https://github.com/n0-computer/iroh/commit/b7e015e4809ae5a015048121607f611bd2403c87))
+
+### Deps
+
+- Fix minimal postcard version ([#4746](https://github.com/n0-computer/iroh/issues/4746)) - ([a1947ee](https://github.com/n0-computer/iroh/commit/a1947ee205ef9ba41233a14b01896a5a220a2cb3))
+
+
+## [1.6.0](https://github.com/n0-computer/iroh/compare/v1.5.0..v1.6.0) - 2026-12-02
+
+### ⛰️  Features
+
+- *(iroh, iroh-relay)* Add relay protocol v3 binding the handshake to the relay URL - ([d8673c6](https://github.com/n0-computer/iroh/commit/d8673c65d4a6abe35d4e441662851adc057b6345))
+- *(iroh, iroh-relay)* Report relays that support none of the offered protocol versions - ([713bccd](https://github.com/n0-computer/iroh/commit/713bccd0ba64a874149d6c13801d0148abc9e2f9))
+- *(iroh-relay)* Increase listen backlog of the relay listener ([#4699](https://github.com/n0-computer/iroh/issues/4699)) - ([5544ddb](https://github.com/n0-computer/iroh/commit/5544ddbeaa5524855bbd809dc3d48e63778115f0))
+- *(iroh-relay)* Let embedders replace a relay service's URLs - ([3b451d1](https://github.com/n0-computer/iroh/commit/3b451d193c15f1a31ee39764219c3634890e479a))
+
+### 🐛 Bug Fixes
+
+- *(iroh)* Read time from tokio in the noq runtime ([#4677](https://github.com/n0-computer/iroh/issues/4677)) - ([970c569](https://github.com/n0-computer/iroh/commit/970c5690e7358f92d393c33ad373094004bdca46))
+- *(iroh)* Give up the home relay when it leaves the relay map - ([4c12b0f](https://github.com/n0-computer/iroh/commit/4c12b0f7bc8560117beb4940d3fbea94a0f88680))
+- *(iroh)* Key endpoint maps with RandomState ([#4729](https://github.com/n0-computer/iroh/issues/4729)) - ([6509803](https://github.com/n0-computer/iroh/commit/6509803a5349c46f08bfa94d182cb06e1c39a2a3))
+- *(iroh)* Stop caching the IP sockets' GSO limit in TransportsSender ([#4645](https://github.com/n0-computer/iroh/issues/4645)) - ([c2f8338](https://github.com/n0-computer/iroh/commit/c2f8338e18da049e2599e93b818f947534ad7b6c))
+- *(iroh)* Wait for relay queue room without reserving a slot - ([49c8d81](https://github.com/n0-computer/iroh/commit/49c8d817aeb31134e2e0b7bc9971c6bd1016dbc8))
+- *(iroh)* Drop datagrams for a full relay queue instead of stalling every relay - ([3bdc1a4](https://github.com/n0-computer/iroh/commit/3bdc1a4a6db88b4995d11a946c568003fd93d1d7))
+- *(iroh)* Require n0-watcher 1.0.1 - ([54281c9](https://github.com/n0-computer/iroh/commit/54281c9dfc2d8247d3e93810d4f72f67f6d4dffe))
+- *(iroh-dns-server)* Bound the size and time of request bodies - ([57ff9b3](https://github.com/n0-computer/iroh/commit/57ff9b377151da2fe866043cb417f259c5f7089c))
+- *(iroh-dns-server)* Rate limit IPv6 pkarr publishers per /64 network - ([cc3fee5](https://github.com/n0-computer/iroh/commit/cc3fee5abfc329ebb294a7a5fd7d6436e4948bce))
+- *(iroh-dns-server)* Read the DHT cache size without walking the cache - ([8d8e97d](https://github.com/n0-computer/iroh/commit/8d8e97d0e31f1091f27c76468454327185b216a6))
+- *(iroh-dns-server)* Answer NODATA for a type missing at an existing name - ([32ca032](https://github.com/n0-computer/iroh/commit/32ca0325f99196a0e1ab4aa04f08962d88afa38a))
+- *(iroh-dns-server)* Evict future-dated packets by receive time - ([7aaf005](https://github.com/n0-computer/iroh/commit/7aaf0051bbfed3c200b3244d3ce42073d5c37dfb))
+- *(iroh-dns-server)* Key the smart rate limit on the forwarded client IP - ([b414541](https://github.com/n0-computer/iroh/commit/b4145413d5dbd5d836f0e0562f27fc3425012afd))
+- *(iroh-dns-server)* Copy request body chunks as they arrive - ([a9fecda](https://github.com/n0-computer/iroh/commit/a9fecdacec74ef2ebd275e0e3c6c516975c956b7))
+- *(iroh-dns-server)* Answer missing records from the cached zone - ([181e048](https://github.com/n0-computer/iroh/commit/181e048ca8045db9056ffda6a468fc04ddf6dbcb))
+- *(iroh-dns-server)* Copy the cached RRset instead of re-inserting its records per query - ([87b043d](https://github.com/n0-computer/iroh/commit/87b043df57af991c2b34793cd45ecf1662d25afd))
+- *(iroh-relay)* Back off when accepting connections fails ([#4719](https://github.com/n0-computer/iroh/issues/4719)) - ([3955bf6](https://github.com/n0-computer/iroh/commit/3955bf6ea93799f253e57f53d34779e88e36948b))
+- *(iroh-relay)* Fail the websocket stream on a non-binary message - ([8d528ed](https://github.com/n0-computer/iroh/commit/8d528ed917c0c0c1c01c2ebc0c206a6a224c1336))
+- *(iroh-relay)* Turn off datagram receive on the QAD server - ([767ca51](https://github.com/n0-computer/iroh/commit/767ca514415f5d6a7b848f6639044e44ae4018df))
+- *(iroh-relay)* Refuse streams and datagrams on QAD client connections - ([f54de0e](https://github.com/n0-computer/iroh/commit/f54de0e6cf69ca0255d4a7f587793dd5d344c335))
+- *(iroh-relay)* Log and retry a failed certificate reload - ([dca4bf5](https://github.com/n0-computer/iroh/commit/dca4bf5cb521f375e4405b6a0f5fdd36a6782c0c))
+- Make CI on next green again - ([c2fa23e](https://github.com/n0-computer/iroh/commit/c2fa23e267e35125173cf1eb36cb52bbf2d91f75))
+
+### 🚜 Refactor
+
+- *(iroh)* Read the GSO limit through netwatch's UdpSender ([#4736](https://github.com/n0-computer/iroh/issues/4736)) - ([ec8a44d](https://github.com/n0-computer/iroh/commit/ec8a44d134f709dbf35e6c30e4a9394741f0b60c))
+
+### 📚 Documentation
+
+- *(iroh)* Say that NAT traversal starts before after_handshake runs - ([9db745f](https://github.com/n0-computer/iroh/commit/9db745fca3644e89948f3864a15c9409d6f894d3))
+- Start documenting security-relevant behaviour ([#4713](https://github.com/n0-computer/iroh/issues/4713)) - ([eaf3181](https://github.com/n0-computer/iroh/commit/eaf3181a9b6699141952cede256243d1793b1ed0))
+
+### ⚙️ Miscellaneous Tasks
+
+- Fix deny, semver, and hickory breakages ([#4714](https://github.com/n0-computer/iroh/issues/4714)) - ([185ccf5](https://github.com/n0-computer/iroh/commit/185ccf572691326eee2fb4ce2e11a12acc0f3aa6))
+- Delete the docs preview CI workflow ([#4720](https://github.com/n0-computer/iroh/issues/4720)) - ([c7c4248](https://github.com/n0-computer/iroh/commit/c7c4248d7d0e19707ea18542d486a34d2dcd1f55))
+- Run zizmor, pinact and check-for-cc in merge queue ([#4726](https://github.com/n0-computer/iroh/issues/4726)) - ([237dced](https://github.com/n0-computer/iroh/commit/237dced6fb4fc439c42a4e6e1cabfee9bc6fdfa1))
+- Update n0-mainline, n0-dns-resolver, and other deps in lockfile ([#4739](https://github.com/n0-computer/iroh/issues/4739)) - ([5b96149](https://github.com/n0-computer/iroh/commit/5b9614936dda87a60f51dd226dc8afabcd2490c4))
+- Update lockfile to `pin-project-lite`@v0.2.19 - ([8f6dc68](https://github.com/n0-computer/iroh/commit/8f6dc688b84327eec70a1b568b18e64bf320a026))
+
+### Deps
+
+- Bump tokio-rustls-acme and axum-server ([#4721](https://github.com/n0-computer/iroh/issues/4721)) - ([85e8070](https://github.com/n0-computer/iroh/commit/85e8070ee8163eaa0d377721d55464696c368d34))
+- Bump patchbay ([#4737](https://github.com/n0-computer/iroh/issues/4737)) - ([3e9dd78](https://github.com/n0-computer/iroh/commit/3e9dd78e0e4e8362d49becf879b233ca057e9d15))
+- Require noq 1.6.0 - ([6767e27](https://github.com/n0-computer/iroh/commit/6767e274789cdb291646e74cada373ba20ad9cf0))
+
+
+## [1.5.0](https://github.com/n0-computer/iroh/compare/v1.4.2..1.5.0) - 2026-11-19
+
+### ⛰️  Features
+
+- *(iroh)* Expose noq::SendStream::set_affinity ([#4654](https://github.com/n0-computer/iroh/issues/4654)) - ([4d5b4b1](https://github.com/n0-computer/iroh/commit/4d5b4b1d39df491f6364d07293111548f5a7c057))
+- *(iroh)* Add path wait helpers ([#4672](https://github.com/n0-computer/iroh/issues/4672)) - ([1f08ed1](https://github.com/n0-computer/iroh/commit/1f08ed19282cae101667c0ed1494848e79d5441c))
+- *(iroh-relay)* Fix potentially leaking connections during handshake ([#4621](https://github.com/n0-computer/iroh/issues/4621)) - ([9abdae4](https://github.com/n0-computer/iroh/commit/9abdae460b54a936257c3f72bca393ae2d44bccd))
+- *(iroh-relay)* Keep the relay URL's path prefix ([#4617](https://github.com/n0-computer/iroh/issues/4617)) - ([5b98ddb](https://github.com/n0-computer/iroh/commit/5b98ddbaeb5fadea6ec8652e25b9fd1ef207e8e2))
+
+### 🐛 Bug Fixes
+
+- *(iroh-relay)* Keep proxy credentials out of the debug log ([#4653](https://github.com/n0-computer/iroh/issues/4653)) - ([f350394](https://github.com/n0-computer/iroh/commit/f35039493803c240595cc7b56a976b8bb14f8f05))
+- *(iroh-relay)* Drop packets that cannot be encoded instead of disconnecting the recv side ([#4694](https://github.com/n0-computer/iroh/issues/4694)) - ([325b3d3](https://github.com/n0-computer/iroh/commit/325b3d3e13785e52d5e159852bd0fa732d063aad))
+- *(iroh-relay)* Prevent empty datagrams payload from disconnecting recipient ([#4646](https://github.com/n0-computer/iroh/issues/4646)) - ([55181bf](https://github.com/n0-computer/iroh/commit/55181bfd33b67e70e5388adaccb218bf00312d2e))
+
+### 📚 Documentation
+
+- Add example for stream affinity ([#4667](https://github.com/n0-computer/iroh/issues/4667)) - ([d18a684](https://github.com/n0-computer/iroh/commit/d18a684ec870ccb8a4deb69d7c52b456e100f874))
+
+### 🧪 Testing
+
+- *(iroh)* Add patchbay test for stream affinity ([#4671](https://github.com/n0-computer/iroh/issues/4671)) - ([a87799f](https://github.com/n0-computer/iroh/commit/a87799f744081ab52fdb3b1a2273f68f8cbeeb7f))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(*)* Dependabot updates ([#4652](https://github.com/n0-computer/iroh/issues/4652)) - ([3e9a854](https://github.com/n0-computer/iroh/commit/3e9a854c3292d2fe5958294674b604331d8a350a))
+- *(ci)* Migrate CI runners mostly to blacksmith ([#4635](https://github.com/n0-computer/iroh/issues/4635)) - ([cf0d2b0](https://github.com/n0-computer/iroh/commit/cf0d2b048b625e87e9331dd3b9f921f4c0d8bf71))
+- *(deny)* Ignore unmaintained advisories for chrono and humantime ([#4696](https://github.com/n0-computer/iroh/issues/4696)) - ([a9e9e35](https://github.com/n0-computer/iroh/commit/a9e9e35999166251b68036aed1a506bf44014b80))
+- *(iroh-dns-server)* Update n0-mainline to 0.8.0 ([#4698](https://github.com/n0-computer/iroh/issues/4698)) - ([8797f94](https://github.com/n0-computer/iroh/commit/8797f944ecd198b4293baa46782c95c7db2755e5))
+- Use new minimal-crates CI step ([#4627](https://github.com/n0-computer/iroh/issues/4627)) - ([0f91067](https://github.com/n0-computer/iroh/commit/0f9106731bf1d0cdfe912f22cb67c6d4fe7d13a8))
+- Update Makefile.toml to have a normal dev workflow ([#4508](https://github.com/n0-computer/iroh/issues/4508)) - ([ebdaaef](https://github.com/n0-computer/iroh/commit/ebdaaefecc4b04300694ba4732e06a93a7f81f35))
+- Update the issue template checkboxes ([#4662](https://github.com/n0-computer/iroh/issues/4662)) - ([d27cced](https://github.com/n0-computer/iroh/commit/d27cced69e5a53385a43301b695132eca60542f4))
+
+### 🛡️ Security
+
+- *(*)* Upgrade deps in lockfile to get security fixes ([#4700](https://github.com/n0-computer/iroh/issues/4700)) - ([44c3c9b](https://github.com/n0-computer/iroh/commit/44c3c9b6fd33f84bb47b7e54f417385da9bed3c5))
+
+### Deps
+
+- Upgrade noq, tokio-rustls-acme, and patchbay deps ([#4701](https://github.com/n0-computer/iroh/issues/4701)) - ([7a863f1](https://github.com/n0-computer/iroh/commit/7a863f1b917213da7c1a8e865b35f403a0fc8072))
+
+
+## [1.4.2](https://github.com/n0-computer/iroh/compare/v1.4.1..1.4.2) - 2026-11-19
+
+### 🐛 Bug Fixes
+
+- *(iroh)* Serve the relay actor's inbox and idle timeout while it backs off - ([de1d7f3](https://github.com/n0-computer/iroh/commit/de1d7f32c4b10734013915db45881804ce09d810))
+- *(iroh)* Bound the relay actor's close and keep answering route queries - ([2cdee06](https://github.com/n0-computer/iroh/commit/2cdee06fb59a4d7384676dac75d45e225ce7b78d))
+- *(iroh-relay)* Check the full frame length when decoding client frames - ([41b7244](https://github.com/n0-computer/iroh/commit/41b7244238c78fa3a0bd094e47e5639d264d8382))
+- *(iroh-relay)* Bound the client actor's flushes by the write timeout - ([fe9e92e](https://github.com/n0-computer/iroh/commit/fe9e92eee1f91d77c8c6383d94323b0f43ec98bf))
+- *(iroh-relay)* Stop reading after a ping until its pong is written - ([507ab37](https://github.com/n0-computer/iroh/commit/507ab37534d8f47ff0681761bcf3bfc359655aa6))
+- *(iroh-relay)* Prevent empty datagrams payload from disconnecting recipient ([#4646](https://github.com/n0-computer/iroh/issues/4646)) - ([e58b1e5](https://github.com/n0-computer/iroh/commit/e58b1e5c53a4d8d0189b3432ccd879659f1afd0f))
+- *(iroh-relay)* Drop packets that cannot be encoded instead of disconnecting the recv side ([#4694](https://github.com/n0-computer/iroh/issues/4694)) - ([ddb5460](https://github.com/n0-computer/iroh/commit/ddb546092f6dd7ed3f48c3e61d3bec19215eb5e7))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(deny)* Ignore unmaintained advisories for chrono and humantime ([#4696](https://github.com/n0-computer/iroh/issues/4696)) - ([87fb85e](https://github.com/n0-computer/iroh/commit/87fb85e6b6d93b76e9f814755b9d2c8f55462808))
+
+### Deps
+
+- *(*)* Upgrade deps to get security fixes - ([ba400ec](https://github.com/n0-computer/iroh/commit/ba400ec066b83a1b8ee7707be5fef8760805512b))
+- Update ctutils to 0.4.6 for RUSTSEC-2026-0385 - ([e13fcec](https://github.com/n0-computer/iroh/commit/e13fcec7b109f2bb15f551182f87985cbf81e3a5))
+- Update tokio to 1.54.1 for RUSTSEC-2026-0386 - ([96e56d3](https://github.com/n0-computer/iroh/commit/96e56d3d791e554b3232abfad89bc31d29b889bf))
+
+
+## [1.4.1](https://github.com/n0-computer/iroh/compare/v1.4.0..1.4.1) - 2026-10-21
+
+### 🧪 Testing
+
+- *(iroh)* More generous timeouts for slow CI boxes ([#4626](https://github.com/n0-computer/iroh/issues/4626)) - ([467bf23](https://github.com/n0-computer/iroh/commit/467bf239ca9b3c9d46062e638535e318ee375a4b))
+
+### ⚙️ Miscellaneous Tasks
+
+- Fix changelog ([#4628](https://github.com/n0-computer/iroh/issues/4628)) - ([efcb1c3](https://github.com/n0-computer/iroh/commit/efcb1c3f987127529458f2734a076acacf0254e3))
+- Additional git-cliff fixes - ([60259e1](https://github.com/n0-computer/iroh/commit/60259e1d8ee01c4a86b6e6ab2cebaae991cd1181))
+
+### Deps
+
+- Update rustls-webpki to remove untrusted SPKI ([#4624](https://github.com/n0-computer/iroh/issues/4624)) - ([3f4ce2f](https://github.com/n0-computer/iroh/commit/3f4ce2fe170e760386d392d58fb5632e9f1e4b96))
+
+
+
+## [1.4.0](https://github.com/n0-computer/iroh/compare/v1.3.0..1.4.0) - 2026-10-20
+
+### ⛰️  Features
+
+- *(iroh-relay)* Send `X-Iroh-Endpoint-Id` header and deprecate `X-Iroh-NodeId` ([#4586](https://github.com/n0-computer/iroh/issues/4586)) - ([f953e82](https://github.com/n0-computer/iroh/commit/f953e82581bd4ede8ef09951f49b2f031cea36a7))
+
+### 🐛 Bug Fixes
+
+- *(dns-server)* Stop leaky idle connections ([#4620](https://github.com/n0-computer/iroh/issues/4620)) - ([be65184](https://github.com/n0-computer/iroh/commit/be6518477e399dd8aa995cddc393759f8c0a0c94))
+- *(iroh)* Handle IPv6 literal relay URLs in QAD probes ([#4527](https://github.com/n0-computer/iroh/issues/4527)) - ([a152c9b](https://github.com/n0-computer/iroh/commit/a152c9b5fb9d42b2f457bdf5ab4e9e8cf7ea7b3e))
+- *(iroh)* Bound pending_open_paths while a connection is stuck ([#4551](https://github.com/n0-computer/iroh/issues/4551)) - ([43e232f](https://github.com/n0-computer/iroh/commit/43e232fbcbf11aa9cf03a78ac83f52296f01d6b3))
+- *(iroh)* Reduce cache startup memory ([#4574](https://github.com/n0-computer/iroh/issues/4574)) - ([dce5173](https://github.com/n0-computer/iroh/commit/dce5173bc43c70441249a784012dbe7a1f5b3afe))
+- *(iroh)* Correct tracing span for async context ([#4582](https://github.com/n0-computer/iroh/issues/4582)) - ([a03424a](https://github.com/n0-computer/iroh/commit/a03424a56c615d111eb24d9e79dd7f97b2069f49))
+- *(iroh)* Send pkarr requests through the endpoint's proxy ([#4595](https://github.com/n0-computer/iroh/issues/4595)) - ([188593d](https://github.com/n0-computer/iroh/commit/188593d6e2fd6f9a1739bc2c5a543b0131bf3519))
+- *(iroh)* Don't send net_report probes through the environment's proxy ([#4592](https://github.com/n0-computer/iroh/issues/4592)) - ([2e3b7bf](https://github.com/n0-computer/iroh/commit/2e3b7bf9cae9e3ab0a4b5dbda5a0cfd94aa0833e))
+- *(iroh)* Update local addresses on network change ([#4605](https://github.com/n0-computer/iroh/issues/4605)) - ([86b1242](https://github.com/n0-computer/iroh/commit/86b1242c50ec041b503f81767f2f242f304735dd))
+- *(iroh)* Preserve relay receive outputs and retry after message drops ([#4573](https://github.com/n0-computer/iroh/issues/4573)) - ([26dfe1d](https://github.com/n0-computer/iroh/commit/26dfe1d469e274d38fe3b41617a20f9bb7a10072))
+- *(iroh-relay)* Send correct Proxy-Authorization credentials ([#4591](https://github.com/n0-computer/iroh/issues/4591)) - ([d4490fc](https://github.com/n0-computer/iroh/commit/d4490fcfde8e4dc7260a44a2a982c654748595e2))
+- *(iroh-relay)* Put a timeout on captive portal checks ([#4614](https://github.com/n0-computer/iroh/issues/4614)) - ([2624e32](https://github.com/n0-computer/iroh/commit/2624e3231754a9a6948d4037e1bf536140609941))
+- Increase listen backlog on dns server ([#4619](https://github.com/n0-computer/iroh/issues/4619)) - ([97941d6](https://github.com/n0-computer/iroh/commit/97941d63002d56e35a8e7a892ea5d11c72056651))
+
+### 🚜 Refactor
+
+- *(iroh-dns-server)* Update clap usage to modern v4 APIs ([#4567](https://github.com/n0-computer/iroh/issues/4567)) - ([12cd62b](https://github.com/n0-computer/iroh/commit/12cd62b5d1d689d4595b3770ca14bf58c44d3fc3))
+
+### 📚 Documentation
+
+- *(*)* Add new policies around PR creation and AI use. ([#4575](https://github.com/n0-computer/iroh/issues/4575)) - ([b4c8fc6](https://github.com/n0-computer/iroh/commit/b4c8fc68ef21b78781741fab8c6c86a1043d0f97))
+
+### 🧪 Testing
+
+- *(iroh)* Mark some more patchbay tests flaky ([#4587](https://github.com/n0-computer/iroh/issues/4587)) - ([41e782a](https://github.com/n0-computer/iroh/commit/41e782a8f0c858bcd1f74bfc703758244d5a6538))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(*)* Fix link in AI_POLICY.md ([#4583](https://github.com/n0-computer/iroh/issues/4583)) - ([82e6f04](https://github.com/n0-computer/iroh/commit/82e6f048d3e3d654a2924ffae0e0f2a46fa56c08))
+- *(ci)* Use the common workflow for min-crates ([#4505](https://github.com/n0-computer/iroh/issues/4505)) - ([71efe80](https://github.com/n0-computer/iroh/commit/71efe8075d0894bd51fc3c9a8e1ccfabadac1e83))
+- *(ci)* Set pinact cooldown to only 6 days ([#4569](https://github.com/n0-computer/iroh/issues/4569)) - ([5a09b2a](https://github.com/n0-computer/iroh/commit/5a09b2a64a2eb2442191e9c94ac077a4da33ca66))
+- *(ci)* Use safer self-repo syntax ([#4570](https://github.com/n0-computer/iroh/issues/4570)) - ([5c2f5bc](https://github.com/n0-computer/iroh/commit/5c2f5bcdddc28885217719b639a1cf897c4da6eb))
+- *(ci)* Drop the stale setup-android pinact exception ([#4563](https://github.com/n0-computer/iroh/issues/4563)) - ([13cd54d](https://github.com/n0-computer/iroh/commit/13cd54d1d2617b7de9b1878d80feed69ff99cd3a))
+- Fix typo ([#4560](https://github.com/n0-computer/iroh/issues/4560)) - ([187f59e](https://github.com/n0-computer/iroh/commit/187f59e80afdae6bd9866002b33d3365c00b06d8))
+- Fixup some linting infra ([#4609](https://github.com/n0-computer/iroh/issues/4609)) - ([0a3ef1a](https://github.com/n0-computer/iroh/commit/0a3ef1a5a88e5f29c2770de12b96b113bfc841ac))
+- Trigger some more CI steps for the merge group ([#4618](https://github.com/n0-computer/iroh/issues/4618)) - ([62d71c5](https://github.com/n0-computer/iroh/commit/62d71c564e50d9f2f46234d7c96c93bff51dd3ca))
+- Update noq dependency - ([d506cb9](https://github.com/n0-computer/iroh/commit/d506cb967599c0d1901becf591e286930a8b48d2))
+
 ## [1.3.0](https://github.com/n0-computer/iroh/compare/v1.2.0..1.3.0) - 2026-09-28
 
 ### ⛰️  Features

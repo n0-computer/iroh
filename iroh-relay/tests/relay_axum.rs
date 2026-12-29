@@ -5,6 +5,9 @@
 //! as expected by iroh-relay's protocol handler, and then runs the
 //! handshake plus client registration directly.
 //!
+//! It negotiates relay protocol v3, which binds the handshake to the URLs clients use to
+//! reach this relay.
+//!
 //! [`BytesStreamSink`]: iroh_relay::protos::streams::BytesStreamSink
 
 #![cfg(feature = "server")]
@@ -33,11 +36,11 @@ use iroh_dns::dns::DnsResolver;
 use iroh_relay::{
     ExportKeyingMaterial, KeyCache,
     client::ClientBuilder,
-    http::{CLIENT_AUTH_HEADER, ProtocolVersion, RELAY_PATH, RELAY_PROBE_PATH},
+    http::{CLIENT_AUTH_HEADER, ProtocolVersion, RELAY_PROBE_RELATIVE_PATH, RELAY_RELATIVE_PATH},
     protos::{handshake, streams::StreamError},
     server::{
-        AllowAll, ClientRequest, DynAccessControl, Metrics, client::Config, clients::Clients,
-        streams::RelayedStream,
+        AllowAll, ClientRequest, DynAccessControl, Metrics, RelayUrls, client::Config,
+        clients::Clients, streams::RelayedStream,
     },
     tls::{CaTlsConfig, default_provider},
 };
@@ -54,28 +57,32 @@ struct RelayState {
     access: Arc<dyn DynAccessControl>,
     metrics: Arc<Metrics>,
     clients: Clients,
+    /// The URLs clients use to reach this relay, which the v3 handshake verifies.
+    relay_urls: RelayUrls,
 }
 
 impl RelayState {
-    fn new() -> Self {
+    fn new(relay_urls: RelayUrls) -> Self {
         Self {
             key_cache: KeyCache::new(1024),
             access: Arc::new(AllowAll),
             metrics: Arc::new(Metrics::default()),
             clients: Clients::default(),
+            relay_urls,
         }
     }
 }
 
 async fn serve_axum() -> Result<(SocketAddr, AbortOnDropHandle<()>)> {
-    let state = RelayState::new();
-    let router = Router::new()
-        .route(RELAY_PATH, get(relay_handler))
-        .route(RELAY_PROBE_PATH, get(ping_handler))
-        .with_state(state);
-
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let relay_url: RelayUrl = format!("http://{addr}").parse()?;
+    let state = RelayState::new(RelayUrls::new([relay_url])?);
+    let router = Router::new()
+        .route(&format!("/{RELAY_RELATIVE_PATH}"), get(relay_handler))
+        .route(&format!("/{RELAY_PROBE_RELATIVE_PATH}"), get(ping_handler))
+        .with_state(state);
+
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, router.into_make_service()).await;
     });
@@ -91,7 +98,7 @@ async fn relay_handler(
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let client_auth_header = parts.headers.get(CLIENT_AUTH_HEADER).cloned();
-    let ws = ws.protocols([ProtocolVersion::V2.to_str()]);
+    let ws = ws.protocols([ProtocolVersion::V3.to_str()]);
     Ok(ws.on_upgrade(move |socket| async move {
         if let Err(error) = handle_relay_websocket(socket, state, parts, client_auth_header).await {
             warn!("relay websocket error: {error:#}");
@@ -184,12 +191,14 @@ async fn handle_relay_websocket(
     client_auth_header: Option<http::HeaderValue>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut adapter = AxumWebSocketAdapter::new(socket);
-    let authentication = handshake::serverside(&mut adapter, client_auth_header).await?;
+    let authentication =
+        handshake::serverside_url_bound(&mut adapter, client_auth_header, &state.relay_urls)
+            .await?;
     trace!(?authentication.mechanism, "verified authentication");
 
     let request = ClientRequest::new(
         authentication.client_key,
-        ProtocolVersion::V2,
+        ProtocolVersion::V3,
         request_parts,
     );
     let guard = authentication
@@ -198,7 +207,7 @@ async fn handle_relay_websocket(
     trace!("verified authorization");
 
     let stream = RelayedStream::new(adapter, state.key_cache.clone());
-    let config = Config::new(guard, stream, ProtocolVersion::V2);
+    let config = Config::new(guard, stream, ProtocolVersion::V3);
     state.clients.register(config, state.metrics.clone());
     Ok(())
 }
@@ -226,6 +235,8 @@ async fn relay_embed_axum() -> Result<()> {
             DnsResolver::new(),
         )
         .tls_client_config(tls_config)
+        // Fails unless the relay negotiates v3.
+        .min_protocol_version(ProtocolVersion::V3)
         .connect(),
     )
     .await

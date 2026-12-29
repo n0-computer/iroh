@@ -20,12 +20,10 @@ pub fn self_signed_tls_certs_and_config() -> (
     let private_key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     let private_key = rustls::pki_types::PrivateKeyDer::from(private_key);
     let certs = vec![rustls_cert.clone()];
-    let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocols supported by ring")
-    .with_no_client_auth();
+    let server_config = rustls::ServerConfig::builder_with_provider(crate::tls::default_provider())
+        .with_safe_default_protocol_versions()
+        .expect("protocols supported by the default provider")
+        .with_no_client_auth();
 
     let server_config = server_config
         .with_single_cert(certs.clone(), private_key)
@@ -42,6 +40,7 @@ pub fn tls_config() -> TlsConfig {
     TlsConfig {
         cert: CertConfig::Manual { server_config },
         https_bind_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+        https_listener: None,
     }
 }
 
@@ -50,13 +49,25 @@ pub fn tls_config() -> TlsConfig {
 /// - Binds http to an OS assigned port on ipv4.
 /// - Uses [`tls_config`] to enable TLS.
 /// - Uses default limits.
+///
+/// Because [`RelayConfig::relay_urls`] is unset, this relay offers protocol v1 and v2
+/// only. To also offer [`ProtocolVersion::V3`], pre-bind the HTTPS listener so its port
+/// is known, build [`RelayConfig::tls`] via [`TlsConfig::from_https_listener`] (using
+/// [`self_signed_tls_certs_and_config`]), and set [`RelayConfig::relay_urls`] to the URL
+/// test clients will dial, for example `https://localhost:{port}/`.
+///
+/// [`ProtocolVersion::V3`]: crate::http::ProtocolVersion::V3
 pub fn relay_config() -> RelayConfig {
     RelayConfig {
         http_bind_addr: (Ipv4Addr::LOCALHOST, 0).into(),
         tls: Some(tls_config()),
         limits: Default::default(),
         key_cache_capacity: Some(1024),
+        listen_backlog: None,
         access: Arc::new(AllowAll),
+        min_protocol_version: crate::http::ProtocolVersion::OLDEST,
+        relay_urls: None,
+        http_listener: None,
     }
 }
 
@@ -74,7 +85,7 @@ pub fn quic_config() -> QuicConfig {
 
 /// Creates a [`ServerConfig`] suitable for testing.
 ///
-/// - Relaying is enabled using [`relay_config`]
+/// - Relaying is enabled using [`relay_config`], which offers relay protocol v1 and v2 only.
 /// - QUIC addr discovery is disabled.
 /// - Metrics are not enabled.
 pub fn server_config() -> ServerConfig {
