@@ -275,6 +275,7 @@ pub(crate) mod runtime;
 pub(crate) mod util;
 
 pub mod address_lookup;
+pub mod clock;
 pub mod defaults;
 pub mod endpoint;
 pub mod metrics;
