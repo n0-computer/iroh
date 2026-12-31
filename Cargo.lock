@@ -226,9 +226,9 @@ dependencies = [
 
 [[package]]
 name = "async_io_stream"
-version = "0.3.3"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6d7b9decdf35d8908a7e3ef02f64c5e9b1695e230154c0e8de3969142d9b94c"
+checksum = "271de5d79c55cdaa0d025432ea0ea85c29fd20df538c4fb1751ef355150de082"
 dependencies = [
  "futures",
  "pharos",
@@ -1565,6 +1565,16 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "futures_ringbuf"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efb24df9acd9b360cd3993aca6642c54a271f06fe165be9f5e34f6a4111cd284"
+dependencies = [
+ "futures",
+ "rustc_version",
 ]
 
 [[package]]
@@ -3529,11 +3539,12 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pharos"
-version = "0.5.3"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9567389417feee6ce15dd6527a8a1ecac205ef62c2932bcf3d9f6fc5b78b414"
+checksum = "c7956a4e1a5692a330e96f8597f4f187cbd0d65c21ce0fdf56499b116f2d9cac"
 dependencies = [
  "futures",
+ "futures_ringbuf",
  "rustc_version",
 ]
 
@@ -6078,9 +6089,9 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "ws_stream_wasm"
-version = "0.7.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c173014acad22e83f16403ee360115b38846fe754e735c5d9d3803fe70c6abc"
+checksum = "d4826e94a33276aa892810cc62de7644bc232546aaaaf38aa0f9fafe0d40ba4f"
 dependencies = [
  "async_io_stream",
  "futures",
